@@ -23,7 +23,7 @@ ExecStart=/path/to/muse-glimmer-1.5-r9700/build/bin/llama-server \
   --alias muse-glimmer-1.5-30b \
   -ngl 999 \
   -ngld 999 \
-  -c 131072 -b 2048 -ub 2048 -ctk f16 -ctv f16 \
+  -c 262144 -b 2048 -ub 2048 -ctk f16 -ctv f16 \
   --flash-attn on \
   --temp 1.0 \
   --top-p 0.95 \

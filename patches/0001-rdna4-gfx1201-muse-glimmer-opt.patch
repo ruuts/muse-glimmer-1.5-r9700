@@ -1,5 +1,5 @@
 diff --git a/common/sampling.cpp b/common/sampling.cpp
-index 078bfd9..4c965fc 100644
+index 078bfd9..1a8920f 100644
 --- a/common/sampling.cpp
 +++ b/common/sampling.cpp
 @@ -353,6 +353,21 @@ struct common_sampler * common_sampler_init(
@@ -32,7 +32,33 @@ index 078bfd9..4c965fc 100644
      } else if (params.mirostat == 1) {
          samplers.push_back(llama_sampler_init_temp(params.temp));
          samplers.push_back(llama_sampler_init_mirostat(llama_vocab_n_tokens(vocab), params.seed, params.mirostat_tau, params.mirostat_eta, 100));
-@@ -624,8 +640,6 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+@@ -427,7 +443,7 @@ struct common_sampler * common_sampler_init(
+         llama_sampler_chain_add(chain, smpl);
+     }
+ 
+-    if (grmr && params.backend_sampling) {
++    if (grmr && params.backend_sampling && !llama_sampler_grammar_is_awaiting_trigger(grmr)) {
+         LOG_WRN("%s: backend sampling is not compatible with grammar, disabling\n", __func__);
+ 
+         params.backend_sampling = false;
+@@ -611,6 +627,16 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
+     return gsmpl->chain;
+ }
+ 
++bool common_sampler_can_use_backend_sampling(const struct common_sampler * gsmpl) {
++    if (!gsmpl || !gsmpl->params.backend_sampling || gsmpl->rbudget) {
++        return false;
++    }
++    if (gsmpl->grmr && !llama_sampler_grammar_is_awaiting_trigger(gsmpl->grmr)) {
++        return false;
++    }
++    return true;
++}
++
+ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
+     llama_synchronize(ctx);
+ 
+@@ -624,8 +650,6 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
      auto & chain = gsmpl->chain;
      auto & cur_p = gsmpl->cur_p; // initialized by set_logits
  
@@ -41,8 +67,13 @@ index 078bfd9..4c965fc 100644
      // Check if a backend sampler has already sampled a token in which case we
      // return that token id directly.
      {
-@@ -637,6 +651,15 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
-             GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
+@@ -634,9 +658,19 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+         if (id != LLAMA_TOKEN_NULL) {
+             LOG_DBG("%s: Backend sampler selected token: '%d'. Will not run any CPU samplers\n", __func__, id);
+ 
+-            GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
++            GGML_ASSERT((!gsmpl->grmr || llama_sampler_grammar_is_awaiting_trigger(gsmpl->grmr)) &&
++                        "using active grammar in combination with backend sampling is not supported");
              GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
  
 +            if (llama_get_sampled_probs_ith(ctx, idx) == nullptr &&
@@ -57,7 +88,7 @@ index 078bfd9..4c965fc 100644
              for (size_t i = 0; i < cur_p.size; ++i) {
                  if (cur_p.data[i].id == id) {
                      cur_p.selected = i;
-@@ -648,6 +671,8 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+@@ -648,6 +682,8 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
          }
      }
  
@@ -66,6 +97,60 @@ index 078bfd9..4c965fc 100644
      // apply reasoning budget first
      llama_sampler_apply(rbudget, &cur_p);
  
+@@ -702,6 +738,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
+     result.reserve(idxs.size());
+ 
+     const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
++    const bool used_backend = llama_get_sampled_token_ith(ctx, idxs[0]) != LLAMA_TOKEN_NULL;
+ 
+     size_t i = 0;
+     for (; i < draft.size(); i++) {
+@@ -711,6 +748,12 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
+ 
+         result.push_back(id);
+ 
++        // if a lazy grammar just triggered during backend sampling, stop accepting further
++        // backend-sampled draft tokens so the next step runs with the full-vocab CPU grammar
++        if (used_backend && gsmpl->grmr && !llama_sampler_grammar_is_awaiting_trigger(gsmpl->grmr)) {
++            break;
++        }
++
+         // do not accept draft tokens after an EOG - they are not output but would stay in the context
+         // on replay the last token is from the target and can be EOG, so a trailing EOG is still accepted
+         if (draft[i] != id || (llama_vocab_is_eog(vocab, id) && i + 1 < draft.size())) {
+@@ -755,6 +798,8 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
+ 
+     std::vector<llama_token_data> cand; // candidate array masked by the grammar, if there is one
+ 
++    const bool used_backend = llama_get_sampled_token_ith(ctx, idxs[0]) != LLAMA_TOKEN_NULL;
++
+     size_t i = 0;
+     for (; i < draft.size(); i++) {
+         // leaves the target distribution in the candidate array
+@@ -803,6 +848,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
+         if (q_x > 0.0f && (p_x >= q_x || uni(gsmpl->rng) < p_x / q_x)) {
+             common_sampler_accept(gsmpl, draft[i], true);
+             result.push_back(draft[i]);
++            if (used_backend && gsmpl->grmr && !llama_sampler_grammar_is_awaiting_trigger(gsmpl->grmr)) {
++                break;
++            }
+             continue;
+         }
+ 
+diff --git a/common/sampling.h b/common/sampling.h
+index f19bd27..485a1cb 100644
+--- a/common/sampling.h
++++ b/common/sampling.h
+@@ -55,6 +55,9 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
+ // get the underlying llama_sampler_chain
+ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
+ 
++// returns true when backend sampling is enabled and no active grammar/reasoning-budget blocks it
++bool common_sampler_can_use_backend_sampling(const struct common_sampler * gsmpl);
++
+ // extended sampling implementation:
+ //
+ // - set logits
 diff --git a/ggml/src/ggml-cuda/argsort.cu b/ggml/src/ggml-cuda/argsort.cu
 index a265022..e6419e1 100644
 --- a/ggml/src/ggml-cuda/argsort.cu
@@ -2015,8 +2100,40 @@ index 62aaf03..694170c 100644
          unary_gated_cuda<op>((const float *) unary_src->data, (const float *) other_src->data,
                               (float *) mul_node->data, k, nc,
                               unary_stride / sizeof(float), other_stride / sizeof(float), stream);
+diff --git a/include/llama.h b/include/llama.h
+index a827f52..957f361 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1592,6 +1592,9 @@ extern "C" {
+                const llama_token * trigger_tokens,
+                             size_t num_trigger_tokens);
+ 
++    /// @details Returns true if smpl is a lazy grammar sampler that has not yet been triggered.
++    LLAMA_API bool llama_sampler_grammar_is_awaiting_trigger(const struct llama_sampler * smpl);
++
+ 
+     /// NOTE: Avoid using on the full vocabulary as searching for repeated tokens can become slow. For example, apply top-k or top-p sampling first.
+     LLAMA_API struct llama_sampler * llama_sampler_init_penalties(
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 454d4fe..b3edb16 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1987,6 +1987,13 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
+ 
+     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
+ 
++    if (auto it = sampling.samplers.find(seq_id); it != sampling.samplers.end()) {
++        if (it->second == sampler) {
++            return true;
++        }
++        llama_sampler_backend_deinit(it->second);
++    }
++
+     if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+         static bool warned = false;
+         if (!warned) {
 diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
-index d8cd441..e42a92d 100644
+index d8cd441..9544d1e 100644
 --- a/src/llama-sampler.cpp
 +++ b/src/llama-sampler.cpp
 @@ -1093,7 +1093,9 @@ static void llama_sampler_greedy_backend_apply(
@@ -2030,6 +2147,66 @@ index d8cd441..e42a92d 100644
  }
  
  static struct llama_sampler_i llama_sampler_greedy_i = {
+@@ -1442,6 +1444,32 @@ void llama_sampler_backend_begin(llama_sampler * sampler) {
+     }
+ }
+ 
++void llama_sampler_backend_deinit(llama_sampler * sampler) {
++    if (!sampler) {
++        return;
++    }
++
++    if (sampler->iface == &llama_sampler_chain_i) {
++        auto * chain = (llama_sampler_chain *) sampler->ctx;
++        for (auto & entry : chain->samplers) {
++            if (entry.is_backend) {
++                if (entry.ptr->iface->backend_reset) {
++                    entry.ptr->iface->backend_reset(entry.ptr);
++                }
++                llama_sampler_backend_deinit(entry.ptr);
++                entry.is_backend = false;
++            }
++        }
++        chain->is_init = false;
++        chain->n_nodes = 0;
++    } else if (sampler->iface == &llama_sampler_dist_i) {
++        auto * ctx = (llama_sampler_dist *) sampler->ctx;
++        ctx->backend_transactional = false;
++        ctx->n_backend_draws_generated = 0;
++        ctx->n_backend_draws_committed = 0;
++    }
++}
++
+ // top-k
+ 
+ struct llama_sampler_top_k : public llama_sampler_backend {
+@@ -2824,6 +2852,14 @@ struct llama_sampler * llama_sampler_init_grammar_lazy_patterns(
+     return llama_sampler_init_grammar_impl(vocab, grammar_str, grammar_root, /* lazy= */ true, trigger_tokens, num_trigger_tokens, trigger_patterns, num_trigger_patterns);
+ }
+ 
++bool llama_sampler_grammar_is_awaiting_trigger(const struct llama_sampler * smpl) {
++    if (!smpl || smpl->iface != &llama_sampler_grammar_i) {
++        return false;
++    }
++    const auto * ctx = (const llama_sampler_grammar *) smpl->ctx;
++    return ctx && ctx->grammar && ctx->grammar->lazy && ctx->grammar->awaiting_trigger;
++}
++
+ // penalties
+ 
+ struct llama_sampler_penalties : public llama_sampler_backend {
+diff --git a/src/llama-sampler.h b/src/llama-sampler.h
+index e5db298..c12c1fc 100644
+--- a/src/llama-sampler.h
++++ b/src/llama-sampler.h
+@@ -37,6 +37,7 @@ struct llama_sampler_chain {
+ 
+ uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
+ void llama_sampler_backend_begin(llama_sampler * sampler);
++void llama_sampler_backend_deinit(llama_sampler * sampler);
+ 
+ struct llama_sampler * llama_sampler_init_dry_testing(
+         float   dry_multiplier,
 diff --git a/src/models/dflash2.cpp b/src/models/dflash2.cpp
 index c37e962..3ce8c38 100644
 --- a/src/models/dflash2.cpp
@@ -2043,3 +2220,37 @@ index c37e962..3ce8c38 100644
          result = result ? ggml_add(ctx0, result, term) : term;
      }
      return result;
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 7907794..367cb4f 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2335,6 +2335,7 @@ private:
+ 
+             // TODO: check verify if this actually works with TTS
+             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
++            use_backend_sampling &= common_sampler_can_use_backend_sampling(slot.smpl.get());
+ 
+             // TODO: tmp until backend sampling is fully implemented
+             if (use_backend_sampling) {
+@@ -5298,6 +5299,10 @@ private:
+ 
+             common_sampler_accept(slot.smpl.get(), id, true);
+ 
++            if (slot.task->params.sampling.backend_sampling && !common_sampler_can_use_backend_sampling(slot.smpl.get())) {
++                llama_set_sampler(ctx_tgt, slot.id, nullptr);
++            }
++
+             // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
+             const int64_t t_now = ggml_time_us();
+ 
+@@ -5417,6 +5422,10 @@ private:
+ 
+                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+ 
++                if (slot.task->params.sampling.backend_sampling && !common_sampler_can_use_backend_sampling(slot.smpl.get())) {
++                    llama_set_sampler(ctx_tgt, slot.id, nullptr);
++                }
++
+                 slot.spec_draft = std::move(accepted);
+             }
+ 

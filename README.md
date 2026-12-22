@@ -1,6 +1,6 @@
 # Muse-Glimmer-1.5-30B on AMD Radeon AI PRO R9700 (`gfx1201`) — ROCm/HIP Recipe
 
-Lossless `llama.cpp` ROCm/HIP recipe and custom RDNA 4 (`gfx1201`) kernel patch for running **`Muse-Glimmer-1.5-30B-UD-Q4_K_XL`** with **DFlash-2 speculative decoding (`n_max=15`)**, **Vision (`--mmproj`)**, and **128K context (`-c 131072`)** on a single 32 GiB AMD Radeon AI PRO R9700.
+Lossless `llama.cpp` ROCm/HIP recipe and custom RDNA 4 (`gfx1201`) kernel patch for running **`Muse-Glimmer-1.5-30B-UD-Q4_K_XL`** with **DFlash-2 speculative decoding (`n_max=15`)**, **Vision (`--mmproj`)**, and **256K context (`-c 262144`)** on a single 32 GiB AMD Radeon AI PRO R9700.
 
 Compared to stock `llama.cpp` Vulkan (`radv`) at the same `210 W` power cap, this recipe cuts verify+draft step latency from **`81.5 ms` → `45.4 ms` (`1.80×` faster)**, pushes coding decode from **`67.8` → `127.7 tok/s` median (up to `170.1 tok/s`, or `178.1 tok/s` at `300 W`)**, boosts mixed chat/reasoning decode **`+64%` (`38.4` → `63.1 tok/s`)**, and halves short-prompt TTFT (**`366` → `198 ms`**) — while saturating **>95% of the R9700's GDDR6 memory bandwidth** with zero quantization loss.
 
@@ -19,7 +19,7 @@ Test hardware: AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB GDDR6, measured `604.3
 | Mixed chat/reasoning (`c1_decode`) | `38.42 tok/s` | **`63.05 tok/s`** (`+64%`) | **`61.22 tok/s`** | BW-bound (`mean_len ≈ 3.1`) | 6-prompt mixed panel (`temp=0.6`, `effort=medium`) |
 | Cold prefill (4K / 32K) | `951` / `961 tok/s` | **`1,103`** / **`1,081 tok/s`** | **`1,209`** / **`1,146 tok/s`** | `1,816` / `1,717 tok/s` | Cold unique prompts (`temp=0.0`) |
 | Short TTFT | `366.2 ms` | **`198.3 ms`** (`−46%`) | `224.9 ms` | — | Short warm-session prompt |
-| Peak VRAM (`128K` + `--mmproj`) | `22.2 GiB` | **`22.05 GiB`** | **`22.51 GiB`** | `31.86 GiB` available | `amd-smi` / DRM residency watchdog |
+| Peak VRAM (`256K` / `128K` + `--mmproj`) | `22.2 GiB` (`128K`) | **`23.78 GiB`** (`256K`) / `22.05 GiB` (`128K`) | **`22.51 GiB`** (`128K`) | `31.86 GiB` available | `amd-smi` / DRM residency watchdog |
 
 > **Why `210 W` gets 97.5% of `300 W` decode speed:** At `45.35 ms/step`, the patched HIP kernels saturate GDDR6 memory bandwidth (`MEM_CLK = 1258 MHz` at both power caps; large `Q4_K` matmuls reach `535–580 GB/s`). Raising the power cap to `300 W` boosts `GFX_CLK` (`~2350 → 2835 MHz`), which speeds up compute-bound prefill by `+6–10%` while decode only improves `+2.5%` (`−1.1 ms/step`). See [THEORY.md](THEORY.md) for the full byte/FLOP ceiling math.
 
@@ -34,10 +34,10 @@ Test hardware: AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB GDDR6, measured `604.3
 ### 3. Qualification Gates (All PASS on Clean Build)
 
 - **Chat & reasoning coherence**: PASS (`85.71 km/h` with separated `reasoning_content`).
-- **OpenAI tool-call round-trip**: PASS (`get_gpu_temp` → tool result `49` → final answer quotes `49°C`).
+- **OpenAI tool-call round-trip (lazy & eager)**: PASS (`tool_choice=auto` lazy grammar at `temp=1.0` keeps GPU backend sampling active at `48.8–49.2 ms/step` — `45.2 ms/step` at `temp=0.0` — and transitions cleanly to CPU grammar on trigger; `tool_choice=required` eager grammar falls back cleanly to CPU grammar).
 - **Vision (`--mmproj`)**: PASS (accurately transcribes image text and numbers).
 - **Greedy determinism (`temp=0.0`)**: PASS (bit-identical SHA-256 across repeated runs).
-- **128K long-context needle retrieval**: PASS (`3/3` random codes retrieved at **8.6K**, **72.4K**, and **110.5K** prompt tokens; peak VRAM `22.51 GiB`).
+- **256K long-context needle retrieval**: PASS (`3/3` random codes retrieved at **8.6K**, **72.4K**, **110.5K**, and **210.4K** prompt tokens; peak VRAM **`23.78 GiB`** at `-c 262144`).
 
 See [bench/results.md](bench/results.md) for the full step-by-step hill-climb log.
 
@@ -45,7 +45,7 @@ See [bench/results.md](bench/results.md) for the full step-by-step hill-climb lo
 
 ## What the Patch Changes (`patches/0001-rdna4-gfx1201-muse-glimmer-opt.patch`)
 
-12 files (`+1604 / -57`) against `ggml-org/llama.cpp` @ `3e3b487943e5c9608533476ae7edf35f748074f8`:
+17 files (`+1686 / -59`) against `ggml-org/llama.cpp` @ `3e3b487943e5c9608533476ae7edf35f748074f8`:
 
 1. **RDNA 4 `Q4_K` `mmq-few` kernels (`mmq-few.cu`, `mmq-few.cuh`, `common-context.cuh`, `ggml-cuda.cu`)**:
    - Half-warp `2×int2` `Q4_K` loads, `NWARPS=8` (and deterministic `NWARPS=16` single-pass kernel for `ne01 <= 512`, avoiding Split-K `atomicAdd` non-determinism).
@@ -56,9 +56,10 @@ See [bench/results.md](bench/results.md) for the full step-by-step hill-climb lo
    - 5-op dual-output `post_norm + residual_add + next_pre_norm` (`rms_norm_post_add_pre_f32`) and contiguous `float4` `unary_gated` with inlined `MMQ_Q8_1_DS_LAYOUT_DS4` WMMA quantization directly into `ctx.mmq_few_y_buf` — eliminating 155 separate `quantize` launches and activation VRAM reads per step.
 3. **Fused DFlash-2 causal group convolution (`dflash2.cpp`, `fusion.cu`)**:
    - Single-pass `float4` `k_dflash2_conv_f32` kernel + subgraph matcher replacing ~360 tiny DFlash-2 conv ops per step with 20 launches.
-4. **HIP `ARGSORT` & pure-greedy GPU sampling (`argsort.cu`, `llama-sampler.cpp`, `common/sampling.cpp`)**:
+4. **HIP `ARGSORT`, pure-greedy GPU sampling & lazy-grammar GPU sampling (`argsort.cu`, `llama.h`, `llama-sampler.h`, `llama-sampler.cpp`, `llama-context.cpp`, `common/sampling.h`, `common/sampling.cpp`, `server-context.cpp`)**:
    - Enables `GGML_OP_ARGSORT` on HIP via `rocprim::segmented_radix_sort_pairs` plus a fast shared-memory bitonic path for sparse post-top-k rows (`≤ 1024` finite entries).
    - Pure-greedy GPU fast path (`temp == 0.0`) that clears `data->logits`/`data->candidates` once sampled on GPU, eliminating a `12.9 MB`/step PCIe/USB4 D2H logits copy and 202K CPU loop.
+   - Keeps GPU `--backend-sampling` active while a lazy tool-call grammar awaits its trigger (saving `6.4–10.4 ms/step` in agentic harnesses like Pi/OpenCode that attach `tools: [...]` to every request), then aborts remaining draft tokens on the trigger step and cleanly deinits/detaches the backend sampler so tool-call JSON runs on exact full-vocab CPU grammar.
 
 ---
 
@@ -111,9 +112,9 @@ HIP_VISIBLE_DEVICES=0 MODEL_DIR=./models/Muse-Glimmer-1.5-30B ./scripts/serve.sh
 # 6-prompt coding & step-latency benchmark
 python3 bench/code_bench.py http://127.0.0.1:8080 muse-glimmer-1.5-30b 1024
 
-# Acceptance gates: chat/reasoning, tool-call round-trip, greedy determinism, 128K needle retrieval
+# Acceptance gates: chat/reasoning, tool-call round-trip, greedy determinism, 256K needle retrieval
 # (optionally pass --image /path/to/image.jpg to also test --mmproj vision)
-python3 bench/qual_gates.py --base-url http://127.0.0.1:8080 --model muse-glimmer-1.5-30b --long-words 105000
+python3 bench/qual_gates.py --base-url http://127.0.0.1:8080 --model muse-glimmer-1.5-30b --long-words 200000
 ```
 
 ### 5. Optional: `systemd` service

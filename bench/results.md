@@ -36,8 +36,12 @@ All 6 greedy prompt hashes matched bit-for-bit between `ctl-vulkan-a` and `ctl-v
 - **Tool-call round-trip**: PASS — model emitted `get_gpu_temp({"gpu":"R9700"})`, received `{"gpu":"R9700","temp_c":49}`, replied `"The current temperature of the **R9700** GPU is **49°C**."`.
 - **Vision (`--mmproj`)**: PASS — accurately read author name and performance figure from a test screenshot.
 - **Greedy determinism**: PASS — two consecutive `temp=0.0` runs produced identical SHA-256 (`d6d28df637fd5762 == d6d28df637fd5762`).
-- **128K needle retrieval (`max_tokens=1024`, `temp=0.0`)**:
-  - `8,605` prompt tokens (`effort=low`): **`3/3`** exact codes in `8.2 s`
-  - `72,428` prompt tokens (`effort=medium`): **`3/3`** exact codes in `71.9 s`
-  - `110,478` prompt tokens (`effort=low`): **`3/3`** exact codes in `117.2 s`
-  - Peak VRAM during 128K gate: **`22.51 GiB`** (no OOM, zero error flags).
+- **256K needle retrieval & lazy-grammar GPU sampling (`-c 262144`, `210 W`, `f16` KV)**:
+  - Load time: `17 s`; VRAM after load: `23.41 GiB`; peak VRAM after 210K prompt: **`23.78 GiB`** (`~8.1 GiB` free on 32 GiB R9700).
+  - With `tools: [...]` attached (`tool_choice=auto`, lazy grammar): `temp=1.0` dropped from `55.6 → 48.8–49.2 ms/step` (`101.9 tok/s` code, `43.2 tok/s` Dutch prose); `temp=0.0` dropped from `55.6 → 45.2 ms/step`.
+  - Lazy tool-call round-trip (`temp=1.0`): **PASS** (`{'gpu': 'R9700'}` → `49°C`); eager grammar (`tool_choice=required`): **PASS** (clean CPU fallback).
+  - Needle retrieval (`max_tokens=1024`, `temp=0.0`):
+    - `8,605` prompt tokens (`effort=low`): **`3/3`** exact codes in `8.2 s`
+    - `72,428` prompt tokens (`effort=medium`): **`3/3`** exact codes in `71.9 s`
+    - `110,478` prompt tokens (`effort=low`): **`3/3`** exact codes in `117.2 s`
+    - `210,350` prompt tokens (`effort=low`, 80% of 256K): **`3/3`** exact codes in `299.8 s` (`23.78 GiB` peak VRAM, zero errors).
