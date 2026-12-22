@@ -1,0 +1,8 @@
+llama.cpp/
+build/
+models/
+*.gguf
+*.log
+__pycache__/
+*.pyc
+.DS_Store
