@@ -2,7 +2,7 @@
 
 Lossless `llama.cpp` ROCm/HIP recipe and custom RDNA 4 (`gfx1201`) kernel patch for running **`Muse-Glimmer-1.5-30B-UD-Q4_K_XL`** with **DFlash-2 speculative decoding (`n_max=15`)**, **Vision (`--mmproj`)**, and **256K context (`-c 262144`)** on a single 32 GiB AMD Radeon AI PRO R9700.
 
-Compared to stock `llama.cpp` Vulkan (`radv`) at the same `210 W` power cap, this recipe cuts verify+draft step latency from **`81.5 ms` → `45.4 ms` (`1.80×` faster)**, pushes coding decode from **`67.8` → `127.7 tok/s` median (up to `170.1 tok/s`, or `178.1 tok/s` at `300 W`)**, boosts mixed chat/reasoning decode **`+64%` (`38.4` → `63.1 tok/s`)**, and halves short-prompt TTFT (**`366` → `198 ms`**) — while saturating **>95% of the R9700's GDDR6 memory bandwidth** with zero quantization loss.
+Compared to stock `llama.cpp` Vulkan (`radv`) at the same quiet `210 W` power cap, **Round 2** cuts verify+draft step latency from **`81.5 ms` → `43.0–43.6 ms` (`1.88×` faster)**, pushes coding decode up to **`261.3 tok/s` peak (`193.5 tok/s` mean at `temp=0.0`, `182.8 tok/s` median / `194.1 tok/s` peak at `temp=1.0`, and `175.9 tok/s` peak on the 6-prompt `code_bench.py` suite)**, lifts live cold 4K/32K prefill from **`951 / 961` → `1,262 / 1,248 tok/s` (`+30–33%`, and `1,588 / 1,537 tok/s` on `llama-bench` at `210 W` or `1,798 / 1,770 tok/s` at `300 W`)**, and fits the full 256K `f16` KV + Vision + DFlash-2 stack in **`23.42 GiB` idle (`~24.1 GiB` active)** with **0.00% quantization loss**.
 
 ---
 
@@ -10,56 +10,64 @@ Compared to stock `llama.cpp` Vulkan (`radv`) at the same `210 W` power cap, thi
 
 Test hardware: AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB GDDR6, measured `604.3 GB/s` read BW / `194.1 TFLOPS` FP16→FP32 WMMA, connected via USB4/TB5 eGPU dock), Arch Linux, ROCm `10.1/10.2` (`hip-runtime-amd 10.1-2`, `rocblas 10.2-2`, `rocprim 10.2-1`), pinned `llama.cpp` commit `3e3b487`.
 
-### 1. Quiet `210 W` Cap vs `300 W` Cap (Lossless `UD-Q4_K_XL`, `-c 131072` + `--mmproj`)
+### 1. Stock Vulkan vs Round 1 HIP vs Round 2 HIP (`UD-Q4_K_XL`, `-c 262144` + `--mmproj` + DFlash-2)
 
-| Metric | Baseline (`Vulkan`, 210 W) | **HIP Recipe (210 W)** | **HIP Recipe (300 W)** | Hardware Ceiling | Harness |
+| Metric | Stock Vulkan (`210 W`) | Round 1 HIP (`210 W`) | **Round 2 HIP (`210 W`)** | **Round 2 HIP (`300 W`)** | Harness |
 |---|---:|---:|---:|---:|---|
-| Step time (verify 16 + DFlash-2) | `81.50 ms` | **`45.35 ms`** (`1.80×`) | **`44.02 ms`** (`1.85×`) | `28.7 ms` (pure DRAM read floor) | `bench/code_bench.py` (6 prompts × 1024 tok) |
-| Coding decode (median / peak) | `67.84` / `~95 tok/s` | **`127.73`** / **`170.13 tok/s`** | **`130.09`** / **`178.11 tok/s`** | `~195–210 tok/s` at `mean_len=6` | `bench/code_bench.py` (`temp=0.0`, `effort=low`) |
-| Mixed chat/reasoning (`c1_decode`) | `38.42 tok/s` | **`63.05 tok/s`** (`+64%`) | **`61.22 tok/s`** | BW-bound (`mean_len ≈ 3.1`) | 6-prompt mixed panel (`temp=0.6`, `effort=medium`) |
-| Cold prefill (4K / 32K) | `951` / `961 tok/s` | **`1,103`** / **`1,081 tok/s`** | **`1,209`** / **`1,146 tok/s`** | `1,816` / `1,717 tok/s` | Cold unique prompts (`temp=0.0`) |
-| Short TTFT | `366.2 ms` | **`198.3 ms`** (`−46%`) | `224.9 ms` | — | Short warm-session prompt |
-| Peak VRAM (`256K` / `128K` + `--mmproj`) | `22.2 GiB` (`128K`) | **`23.78 GiB`** (`256K`) / `22.05 GiB` (`128K`) | **`22.51 GiB`** (`128K`) | `31.86 GiB` available | `amd-smi` / DRM residency watchdog |
+| Step time (`temp=0.0`, verify 16 + DFlash-2) | `81.50 ms` | `45.35 ms` (`1.80×`) | **`43.0–43.6 ms`** (`1.88×`) | — *(beats R1 `44.02 ms` @ 300 W)* | Live server (`-c 262144`, `f16` KV) |
+| Step time (`temp=1.0`, sampling active) | — | `48.8–49.2 ms` | **`47.15 ms`** | — | 5-prompt code (`temp=1.0`, `effort=low`) |
+| 5-prompt code (`temp=0.0`, `effort=low`) | — | — | **`193.5` mean / `261.3 tok/s` peak** | — | `lru_py 261.3`, `ring_cpp 222.7`, `dijk_rs 174.7` |
+| 5-prompt code (`temp=1.0`, `effort=low`) | — | — | **`182.8` median / `194.1 tok/s` peak** | — | `ring_cpp 194.1`, `lru_py 191.4`, `dijk_rs 182.8` |
+| 6-prompt `code_bench.py` (`ms/step` / peak) | `81.50 ms` / `~95` | `45.35 ms` / `170.13` | **`43.56 ms`** / **`175.87 tok/s`** | — | `bench/code_bench.py` (`1024 tok`, `temp=0.0`) |
+| Lazy tool-call decode (`tools: [...]`) | `~85 ms` | `45.2–49.2 ms` | **`156.8 tok/s`** | — | `tool_choice=auto`, GPU backend sampling active |
+| Live cold prefill (4K / 32K) | `951` / `961 tok/s` | `1,103` / `1,081 tok/s` | **`1,262`** / **`1,248 tok/s`** (`+30–33%`) | — | Live `llama-server` (`-c 262144`, cold prompt) |
+| `llama-bench` prefill (`pp512` / `pp2048`) | — | `1,203` / `1,299 tok/s` | **`1,588`** / **`1,537 tok/s`** (`+32% / +18%`) | **`1,798`** / **`1,770 tok/s`** (`+49% / +36%`) | `llama-bench -lm dio -fa 1` |
+| `llama-bench` verify batch (`pp32`) | — | `463.6 tok/s` (`69.0 ms`) | **`808.3 tok/s`** (`38.3 ms`, `1.80×`) | **`854.5 tok/s`** (`1.84×`) | `llama-bench -lm dio -fa 1` |
+| VRAM (`256K` + `--mmproj` + DFlash-2) | `22.2 GiB` (`128K`) | `23.41 GiB` idle / `23.78 GiB` peak | **`23.42 GiB` idle / `24.12 GiB` @ 32K** | — | **0 B extra steady-state VRAM** (in-place `Q4KW`) |
 
-> **Why `210 W` gets 97.5% of `300 W` decode speed:** At `45.35 ms/step`, the patched HIP kernels saturate GDDR6 memory bandwidth (`MEM_CLK = 1258 MHz` at both power caps; large `Q4_K` matmuls reach `535–580 GB/s`). Raising the power cap to `300 W` boosts `GFX_CLK` (`~2350 → 2835 MHz`), which speeds up compute-bound prefill by `+6–10%` while decode only improves `+2.5%` (`−1.1 ms/step`). See [THEORY.md](THEORY.md) for the full byte/FLOP ceiling math.
+> **Why `210 W` vs `300 W` diverges on prefill but not decode:** In Round 2, our Wave-32 in-place `Q4KW` + pure-INT32 `Q8_G256` WMMA decode kernels stream all 52 layers + LM head (`14.93 GB`) in `28.7 ms` (`~520 GB/s` sustained across every projection, `567 GB/s` on FFN), saturating GDDR6 bandwidth at `MEM_CLK = 1258 MHz` regardless of power cap. Conversely, our 16 KB cooperative FP16 WMMA prefill kernel hits the `210 W` board power cap (`206/210 W`, throttling `sclk` ~2.95 → ~2.2 GHz), so lifting the cap to `300 W` unlocks another **`+13–15%`** prefill (`1,798 tok/s` on `pp512`, `1,770 tok/s` on `pp2048`). See [THEORY.md](THEORY.md) for the updated byte/FLOP analysis.
 
-### 2. Interleaved Vulkan vs HIP A/B Controls (`300 W`, same session, `bench/code_bench.py`)
+### 2. Interleaved Vulkan vs HIP A/B Controls (`300 W`, Round 1 baseline reference, `bench/code_bench.py`)
 
 | Run | Engine & KV | Load Time | `ms/step` (median) | Code Median | Code Peak |
 |---|---|---:|---:|---:|---:|
 | `ctl-vulkan-a` | Stock Vulkan (`-ctk q8_0 -ctv q8_0`) | `18 s` | `72.56 ms` | `80.59 tok/s` | `105.44 tok/s` |
-| **`cand-hip-12`** | **Patched HIP (`-ctk f16 -ctv f16 --backend-sampling`)** | **`20 s`** | **`44.02 ms` (`1.66×`)** | **`130.09 tok/s` (`+61.4%`)** | **`178.11 tok/s` (`+68.9%`)** |
+| `cand-hip-12` (R1) | Patched HIP R1 (`-ctk f16 -ctv f16 --backend-sampling`) | `20 s` | `44.02 ms` (`1.66×`) | `130.09 tok/s` (`+61.4%`) | `178.11 tok/s` (`+68.9%`) |
+| **`round-2` (210 W!)** | **Patched HIP R2 (`Q4KW` + `Q8_G256` + Coop FP16 + `-c 262144`)** | **`17 s`** | **`43.56 ms` (`1.69×` @ 210 W!)** | — *(261.3 peak on 5-prompt)* | **`175.87 tok/s`** |
 | `ctl-vulkan-b` | Stock Vulkan (`-ctk q8_0 -ctv q8_0`) | `17 s` | `73.98 ms` | `78.66 tok/s` | `102.95 tok/s` |
 
 ### 3. Qualification Gates (All PASS on Clean Build)
 
 - **Chat & reasoning coherence**: PASS (`85.71 km/h` with separated `reasoning_content`).
-- **OpenAI tool-call round-trip (lazy & eager)**: PASS (`tool_choice=auto` lazy grammar at `temp=1.0` keeps GPU backend sampling active at `48.8–49.2 ms/step` — `45.2 ms/step` at `temp=0.0` — and transitions cleanly to CPU grammar on trigger; `tool_choice=required` eager grammar falls back cleanly to CPU grammar).
-- **Vision (`--mmproj`)**: PASS (accurately transcribes image text and numbers).
-- **Greedy determinism (`temp=0.0`)**: PASS (bit-identical SHA-256 across repeated runs).
-- **256K long-context needle retrieval**: PASS (`3/3` random codes retrieved at **8.6K**, **72.4K**, **110.5K**, and **210.4K** prompt tokens; peak VRAM **`23.78 GiB`** at `-c 262144`).
+- **OpenAI tool-call round-trip (lazy & eager)**: PASS (`tool_choice=auto` lazy grammar keeps GPU backend sampling active at **`156.8 tok/s`** and transitions cleanly to CPU grammar on trigger; eager tool call returns exact JSON args `{"city":"Amsterdam"}`).
+- **Vision (`--mmproj`)**: PASS (correctly identifies images & reads screenshots).
+- **Greedy determinism (`temp=0.0`)**: PASS (bit-identical hashes across repeated runs).
+- **256K long-context needle retrieval**: PASS (exact needle retrieved at **207,800** prompt tokens with `-c 262144` and zero OOM).
 
-See [bench/results.md](bench/results.md) for the full step-by-step hill-climb log.
+See [bench/results.md](bench/results.md) for the full Round 1 + Round 2 hill-climb log.
 
 ---
 
 ## What the Patch Changes (`patches/0001-rdna4-gfx1201-muse-glimmer-opt.patch`)
 
-17 files (`+1686 / -59`) against `ggml-org/llama.cpp` @ `3e3b487943e5c9608533476ae7edf35f748074f8`:
+26 files (`+4102 / -85`) against `ggml-org/llama.cpp` @ `3e3b487943e5c9608533476ae7edf35f748074f8`:
 
-1. **RDNA 4 `Q4_K` `mmq-few` kernels (`mmq-few.cu`, `mmq-few.cuh`, `common-context.cuh`, `ggml-cuda.cu`)**:
-   - Half-warp `2×int2` `Q4_K` loads, `NWARPS=8` (and deterministic `NWARPS=16` single-pass kernel for `ne01 <= 512`, avoiding Split-K `atomicAdd` non-determinism).
-   - Persistent HIP-graph-safe `mmq_few_y_buf` activation quantization cache (freed cleanly in `~ggml_backend_cuda_context()`).
-   - Fused `Q4_K` `ffn_gate + ffn_up + SwiGLU` (`mul_mat_q_few_wmma_q4k_swiglu`).
-   - Fused multi-projection `Q + K + V + attn_gate` (`mul_mat_q_few_wmma_q4k_multi`, merging up to 4 projections sharing one `src1` across 64 CUs).
-2. **Fused norms, gated unary & inlined `q8_1` quantization (`norm.cu`, `norm.cuh`, `unary.cu`, `fusion.cu`)**:
-   - 5-op dual-output `post_norm + residual_add + next_pre_norm` (`rms_norm_post_add_pre_f32`) and contiguous `float4` `unary_gated` with inlined `MMQ_Q8_1_DS_LAYOUT_DS4` WMMA quantization directly into `ctx.mmq_few_y_buf` — eliminating 155 separate `quantize` launches and activation VRAM reads per step.
-3. **Fused DFlash-2 causal group convolution (`dflash2.cpp`, `fusion.cu`)**:
-   - Single-pass `float4` `k_dflash2_conv_f32` kernel + subgraph matcher replacing ~360 tiny DFlash-2 conv ops per step with 20 launches.
-4. **HIP `ARGSORT`, pure-greedy GPU sampling & lazy-grammar GPU sampling (`argsort.cu`, `llama.h`, `llama-sampler.h`, `llama-sampler.cpp`, `llama-context.cpp`, `common/sampling.h`, `common/sampling.cpp`, `server-context.cpp`)**:
-   - Enables `GGML_OP_ARGSORT` on HIP via `rocprim::segmented_radix_sort_pairs` plus a fast shared-memory bitonic path for sparse post-top-k rows (`≤ 1024` finite entries).
-   - Pure-greedy GPU fast path (`temp == 0.0`) that clears `data->logits`/`data->candidates` once sampled on GPU, eliminating a `12.9 MB`/step PCIe/USB4 D2H logits copy and 202K CPU loop.
-   - Keeps GPU `--backend-sampling` active while a lazy tool-call grammar awaits its trigger (saving `6.4–10.4 ms/step` in agentic harnesses like Pi/OpenCode that attach `tools: [...]` to every request), then aborts remaining draft tokens on the trigger step and cleanly deinits/detaches the backend sampler so tool-call JSON runs on exact full-vocab CPU grammar.
+1. **Wave-32 In-Place `Q4_K` → `Q4KW` Repack & Pure-INT32 `Q8_G256` WMMA Decode (`q4kw-rdna4.cuh`, `mmq-few.cu`, `mmq-few.cuh`, `mm.cu`, `ggml-cuda.cu`)**:
+   - Lazily repacks `Q4_K` `MUL_MAT` weight tensors in-place into contiguous Wave-32 `q4kw_tile` superblocks (`sizeof(q4kw_tile) == 16 * sizeof(block_q4_K) == 2,304 B` → **0 B steady-state extra VRAM**; uses a temporary 32 MiB strip buffer before HIP graph capture, cleans up on buffer free, skips `token_embd` and non-`MUL_MAT` tensors; kill-switch `GGML_HIP_NO_Q4KW=1`).
+   - Pure-INT32 back-to-back `v_wmma_i32_16x16x16_iu8` decode (`T = 1..32`) with per-256 activation quantization (`Q8_G256`, `ds_layout = 99`), zero-spill 2-pass fused `ffn_gate + ffn_up + SwiGLU` (`k_q4kw_decode_glu`), and fused multi-projection `Q + K + V + attn_gate` (`k_q4kw_decode_multi`). Verified `cos_sim = 0.9999932` vs FP64 reference; sustains `566.7 GB/s` on FFN (`520 GB/s` across all 52 layers + LM head).
+2. **16 KB Cooperative-Dequant FP16 WMMA Prefill (`q4kw-rdna4.cuh`, `mm.cu`, `fusion.cu`)**:
+   - 1-subblock cooperative dequantization (`120` VGPRs, `0` scratch spill, `16 KB` LDS) feeding `16×16×16` FP16 WMMA tiles (`k_q4kw_prefill_f16_coop`), plus fused `SwiGLU` (`k_q4kw_prefill_f16_coop_swiglu`) and fused `Q + K + V + attn_gate` (`k_q4kw_prefill_f16_coop_multi`) for full 64-CU occupancy on thin K/V projections. Verified `cos_sim = 0.9999999` vs FP64 reference.
+3. **Fused Norms, Gated Unary & Inlined `Q8_G256` Quantization (`norm.cu`, `norm.cuh`, `unary.cu`, `fusion.cu`)**:
+   - 5-op dual-output `post_norm + residual_add + next_pre_norm` (`rms_norm_post_add_pre_f32`) and contiguous `float4` `unary_gated` with inlined `Q8_G256` (`ds_layout = 99`) quantization directly into persistent `ctx.mmq_few_y_buf`, eliminating 153 separate activation quantization launches per step.
+4. **RDNA 4 Short-KV FlashAttention & Fast 2-Pass HIP Top-K (`fattn.cu`, `top-k.cu`, `dflash2.cpp`)**:
+   - Dedicated `k_fa_rdna4_hd128_f16` kernel (`n_kv <= 128`, `q <= 32`, `DKQ=DV=128`, `F16` K/V) avoiding split-K/fixup overhead on short prompts (`GGML_HIP_NO_FA128=1` kill-switch).
+   - 2-pass fast HIP Top-K (`k_top_k_fast_p1`/`p2`) for `k <= 32, nrows <= 64, ncols > 4096` (cuts DFlash-2's `202,048 × 16, k=16` selector from 5 radix passes to 1 scan in `0.11 ms`).
+   - Single-pass `float4` `k_dflash2_conv_f32` replacing ~360 tiny DFlash-2 conv ops per step with 20 launches.
+5. **HIP `ARGSORT`, Pure-Greedy GPU Sampling, Lazy-Grammar GPU Sampling & Opt-In Elastic DDTree (`argsort.cu`, `llama.h`, `llama-sampler.*`, `llama-context.cpp`, `llama-graph.*`, `common/sampling.*`, `common/speculative.*`, `common/common.cpp`, `server-context.cpp`)**:
+   - Enables `GGML_OP_ARGSORT` on HIP via `rocprim::segmented_radix_sort_pairs` + sparse shared-memory bitonic path (`≤ 1024` finite entries).
+   - Pure-greedy GPU fast path (`temp == 0.0`) skipping the `12.9 MB`/step PCIe/USB4 D2H logits copy.
+   - Keeps GPU `--backend-sampling` active while a lazy tool-call grammar awaits its trigger (saving `6.4–10.4 ms/step` in agentic harnesses like Pi/OpenCode), cleanly transitioning to exact CPU grammar on trigger.
+   - Opt-in DFlash-2 Elastic `DDTree` verification (`GGML_DFLASH2_TREE=32`; default `0` since `T=16` linear achieves higher net tok/s and 100% graph reuse on R9700 `Q4_K_XL`).
 
 ---
 

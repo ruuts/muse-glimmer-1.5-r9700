@@ -50,7 +50,8 @@ Measured directly with a standalone HIP microbenchmark (`hipcc --offload-arch=gf
 ### Step-time Floor (short context, `UD-Q4_K_XL`)
 - **Pure DRAM weight-streaming floor**: `17.348 GB / 604.3 GB/s = 28.7 ms/step` (at copy BW `556.5 GB/s`: `31.2 ms/step`).
 - **Compute check at M=16**: `2 × 26.51B × 16 = 0.848 TFLOP` → at `50%` of `194.1 TFLOPS` (`97 TFLOPS`), compute is only **8.7 ms** (< 28.7 ms BW floor), so M=16 verify stays **memory-bandwidth bound** once RDNA 4 WMMA (`mmq-few`) is used.
-- **Achieved (`hip-12`)**: `45.35 ms/step` (`42.57 ms` GPU + `~2.8 ms` host/DFlash overhead) at `210 W`, and `44.02 ms/step` at `300 W`. Individual large `Q4_K` matmuls reach `535–580 GB/s` (>90–95% of copy/read peak), confirming GDDR6 bandwidth saturation.
+- **Achieved (Round 1 `hip-12`)**: `45.35 ms/step` at `210 W`, and `44.02 ms/step` at `300 W`.
+- **Achieved (Round 2 `Q4KW` + `Q8_G256`)**: **`43.0–43.6 ms/step` at `210 W`** (faster than Round 1 even at `300 W`). All 52 target `Q4_K` layers + LM head (`14.93 GB`) execute in **`28.72 ms`** (`520 GB/s` sustained end-to-end across every projection; standalone FFN hits `566.7 GB/s`). The remaining `~14.5 ms` per step is target `FA_f16` (`~4.8 ms` at `kv=1280`), norms/KV-writes/sampling (`~3.5 ms`), and DFlash-2 inject + 5-layer diffusion (`~6.2 ms`).
 
 ### Decode Ceiling (`c1`, short / 4K / 32K / 128K context)
 
@@ -63,10 +64,14 @@ Measured directly with a standalone HIP microbenchmark (`hipcc --offload-arch=gf
 | DFlash-2 (high-accept code) | 8.0 | 278 tok/s | 275 tok/s | 265 tok/s |
 
 ### Practical Prefill Ceiling (50% of `194.1 TFLOPS` = `97.05 TFLOPS`)
-- **4K**: `1,816 tok/s` (achieved: `1,103` @ 210 W, `1,209 tok/s` @ 300 W)
-- **32K**: `1,717 tok/s` (achieved: `1,081` @ 210 W, `1,146 tok/s` @ 300 W)
+- **4K**: `1,816 tok/s` (Round 2 achieved: **`1,262 tok/s`** live @ 210 W; `llama-bench pp512/pp2048` **`1,588 / 1,537 tok/s`** @ 210 W, **`1,798 / 1,770 tok/s`** @ 300 W)
+- **32K**: `1,717 tok/s` (Round 2 achieved: **`1,248 tok/s`** live @ 210 W)
 - **128K**: `1,449 tok/s`
 
-## 4. Why Pushing Past ~180–200 tok/s Sustained Requires Fewer Bytes/Step
+## 4. Lessons Learned in Round 2 (Correcting Round 1's "BW Wall" Diagnosis)
 
-Raising the R9700 power limit from `210 W` (`~2350 MHz` GFX) to `300 W` (`2835 MHz` GFX, `+21%` clock) kept `MEM_CLK = 1258 MHz` unchanged and only reduced decode step time from `45.35` to `44.02–44.38 ms` (`+2.5%`). With `UD-Q4_K_XL` reading `17.35 GB` per verify+draft step, clearing `200+ tok/s` sustained across general prompts on a single R9700 requires reducing weight bytes per step (e.g., `IQ4_XS` / `Q3_K` / 3-bit EXL3) rather than further GPU compute optimizations.
+In Round 1, raising the power cap from `210 W` → `300 W` only improved decode by `+2.5%` (`45.35 → 44.02 ms/step`), which made it look like `45 ms` was already the GDDR6 ceiling. Round 2 proved that diagnosis was **too conservative**:
+1. **Non-coalesced `Q4_K` loads + `Q8_1` DS4 VALU overhead were still hiding ~2.5 ms/step** even at `T=16`, and **~30 ms/step at `T=32`** (`pp32` jumped `1.80×` from `463.6 → 808.3 tok/s` with Wave-32 in-place `Q4KW` repack + pure-INT32 `Q8_G256` WMMA).
+2. **Cooperative FP16 WMMA prefill (`16 KB` LDS, `120` VGPRs, 0 spill)** beat both `rocBLAS` (`10 TFLOPS`) and `WMMA_IU8` (`62–83 TFLOPS`, bottlenecked by `Q4_K` per-32 6-bit scale `__mul24` VALU), sustaining **`~102 TFLOPS` real / `124.7 TFLOPS` synthetic** and pushing `pp512` to **`1,588 tok/s` at `210 W`** (board power-capped at `206/210 W`) and **`1,798 tok/s` at `300 W`**.
+3. **Why `T=16` linear still beats `T=32` Elastic DDTree on `Q4_K_XL`**: `T=32` raises GPU step latency `+22.5%` (`40 → 49 ms`) while improving `mean_len` by `+10–15%`, so `T=16` wins net tok/s and keeps 100% HIP graph reuse (and avoids 16× SWA-2048 KV cell bloat).
+4. **Remaining headroom on lossless `UD-Q4_K_XL`**: `Q4_K` GEMMs are now at `28.7 ms` (only `~3.5 ms` above raw GDDR6 copy floor). Further step-time cuts require either a custom WMMA FlashAttention kernel for `q=16, kv=512..2048` (cutting `FA_f16` from `4.8 ms` → `~1.5 ms`), an on-policy dynamic-shortlist DFlash-2 LM head (`−1.1 ms`), or smaller-byte quants (`IQ4_XS` / 3-bit EXL3).
