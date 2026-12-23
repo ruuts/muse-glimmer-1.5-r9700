@@ -57,6 +57,17 @@ Test hardware: AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB GDDR6, measured `604.3
 | **Balanced (default)** | `TF_DRAFT_NODES=47 TF_MG_TREE_BRANCH=4 TF_MG_TREE_SCALE=1.5 TF_MG_SHORTLIST_ROWS=98304` | `285.6` / `197.0 tok/s` | **`181.8`** / `94.1 tok/s` | **`60.4 tok/s`** | `4.30 ms` |
 | **Peak Code** | `TF_DRAFT_NODES=63 TF_MG_TREE_BRANCH=8 TF_MG_TREE_SCALE=1.2 TF_MG_SHORTLIST_ROWS=131072` | **`305.4`** (`297.8` srv) / **`203.4 tok/s`** (`s=1.35`) | `142.4` / **`97.0 tok/s`** | `54.8 tok/s` | `4.54 ms` (`wide=0`) |
 
+### BetterBench Results (`GGZ14/betterbench 26.12.2.2`, Balanced Default, `300 W`, `--prompt-cache-gib 4`)
+
+Run with the exact `[betterbench]` settings from `jayleaton/muse-glimmer-30b-tensorfold/recipes/muse-glimmer-nvfp4/recipe.toml` (`corpus v1.0`, `passes=6`, `temp=0.7`, `top_p=0.95`, `top_k=20`, `prefill_depths=[2K..106K]`, `concurrency=[1, 2, 4, 8]`, `thinking=on` server default):
+
+| BetterBench Metric | `r9700-v6` Measured | Notes |
+|---|---:|---|
+| **Single-stream weighted median** (`batch=1`, `temp=0.7`) | **`150.6 tok/s`** | `update p50 = 37.2–38.4 ms`, `p99 = 60.3 ms`, `TTFT p50 = 219 ms` |
+| Single-stream breakdown (`med`) | `219.1` summ · `210.9` chat · `181.3` math · `179.7` json · `178.1` file_edit · `140.5` code · `125.9` prose · `114.5` reasoning | `47/48` runs stayed inside `<think>` at default `max_tokens` |
+| **Prefill sweep** (`8K / 16K / 32K / 64K / 106K`, cold nonce) | **`2,743` / `2,764` / `2,809` / `2,732` / `2,743 tok/s`** | Flat through `106K` even with USB4 4 GiB prompt-cache saves (`+21%` @ 32K, `+34%` @ 106K vs `release-v1`); `3,455 / 3,241 tok/s` with `--prompt-cache-gib 0` |
+| **Concurrency sweep** (`c = 1 / 2 / 4 / 8`, `48/48` OK each) | **`139.0` / `216.8` / `335.0` / `447.9 tok/s`** agg | `161.3 / 138.3 / 109.9 / 80.9 tok/s` per-req median (`0` errors) |
+
 ### Qualification Gates (`r9700-v6`, All PASS)
 
 - **Greedy bit-exact parity (`tree == chain`)**: PASS (`lru_py` & `ring_cpp` exact SHA match).

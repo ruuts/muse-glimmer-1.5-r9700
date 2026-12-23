@@ -18,6 +18,39 @@ Built on `jayleaton/muse-glimmer-30b-tensorfold` (`release-v1`, 146 patches over
 | **`r9700-v6` (`98K`, `T=48, b=4, s=1.5`)** | **WMMA12 DFlash-2 convs (`4.30 ms`), W4A16 `r16` + parallel `SandwichTail` (`17..32`), `f48`, `T=48`** | **`29.5 s`** | **`3,455 / 3,473 / 3,241`** (`3,083–3,164` SSE) | **`4.30 ms`** | **`27.55 / 30.95 / 31.60 / 33.83 / 37.18`** | **`285.6 / 197.0`** | **`181.8 / 94.1`** | **`60.4`** | **WINNER (balanced default)** |
 | **`r9700-v6` (`131K`, `T=64, b=8, s=1.2`)** | Same binary, runtime env `TF_DRAFT_NODES=63 TF_MG_TREE_BRANCH=8 TF_MG_TREE_SCALE=1.2 TF_MG_SHORTLIST_ROWS=131072` | **`29.5 s`** | **`3,455 / 3,473 / 3,241`** (`3,066–3,164` SSE) | **`4.54 ms`** (`wide=0`) | **`27.56 / 30.98 / 31.60 / 34.27 / 37.78 / 39.40`** | **`305.4`** (`297.8` srv) / **`203.4`** (`s=1.35`) | **`142.4 / 97.0`** | **`54.8`** | **WINNER (peak `c1` code `>= 300`, 0 widening)** |
 
+### Track 1 BetterBench Evidence (`GGZ14/betterbench 26.12.2.2`, `r9700-v6` Balanced Default, `300 W`, `--prompt-cache-gib 4`)
+
+Settings matching `jayleaton/muse-glimmer-30b-tensorfold` `recipe.toml` (`corpus v1.0`, `passes=6`, `warmup=2`, `temp=0.7`, `top_p=0.95`, `top_k=20`, `prefill_depths=[2000, 8000, 16000, 32000, 64000, 106000]`, `concurrency=[1, 2, 4, 8]`):
+
+```text
+[Single-stream batch=1, temp=0.7, thinking=on]
+  chat          : 210.9 tok/s (med) | 6.91 tok/update | update p50 37.2 ms
+  code          : 140.5 tok/s (med) | 5.37 tok/update | update p50 37.8 ms
+  file_edit     : 178.1 tok/s (med) | 6.87 tok/update | update p50 37.9 ms
+  json          : 179.7 tok/s (med) | 7.16 tok/update | update p50 37.8 ms
+  math          : 181.3 tok/s (med) | 7.05 tok/update | update p50 38.1 ms
+  prose         : 125.9 tok/s (med) | 4.69 tok/update | update p50 38.4 ms
+  reasoning     : 114.5 tok/s (med) | 4.13 tok/update | update p50 38.1 ms
+  summarization : 219.1 tok/s (med) | 8.75 tok/update | update p50 38.1 ms
+  Weighted combined median: 150.6 tok/s | update p99 60.3 ms | TTFT p50 219 ms
+
+[Cold Prefill Sweep (unique nonce, with 4 GiB RAM prompt-cache enabled over USB4)]
+  target   2,000 ( 1,656 tok): 2,115.3 tok/s med (2,143.7 p99) | TTFT 786.8 ms
+  target   8,000 ( 6,052 tok): 2,742.8 tok/s med (2,790.1 p99) | TTFT 2,207.1 ms
+  target  16,000 (11,939 tok): 2,764.3 tok/s med (2,877.4 p99) | TTFT 4,316.5 ms
+  target  32,000 (23,701 tok): 2,809.3 tok/s med (2,883.7 p99) | TTFT 8,415.3 ms
+  target  64,000 (47,153 tok): 2,732.2 tok/s med (2,916.9 p99) | TTFT 17,246.9 ms
+  target 106,000 (77,983 tok): 2,742.5 tok/s med (2,752.8 p99) | TTFT 28,486.4 ms
+
+[Concurrency Sweep (48 requests/level, 100% OK)]
+  c=1 : 139.0 tok/s agg | 161.3 tok/s per-req med | TTFT p50 223.1 ms
+  c=2 : 216.8 tok/s agg | 138.3 tok/s per-req med | TTFT p50 263.2 ms
+  c=4 : 335.0 tok/s agg | 109.9 tok/s per-req med | TTFT p50 279.0 ms
+  c=8 : 447.9 tok/s agg |  80.9 tok/s per-req med | TTFT p50 294.8 ms
+```
+
+*Note: With `--prompt-cache-gib 4` enabled, BetterBench flagged 202 short-prompt single-stream/concurrency requests as hitting the server's prefix cache on shared system prefixes (affects short-prompt TTFT, not decode tok/s or the unique-nonce cold prefill sweep).*
+
 ### Track 1 Qualification Gates (`r9700-v6`)
 - **Greedy parity (`tree == chain`)**: PASS (`lru_py` & `ring_cpp` exact SHA-256 match across tree vs chain)
 - **`xgrammar` JSON schema**: PASS (`{"primes":[2,3,5]}`)
