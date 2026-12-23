@@ -1,0 +1,2296 @@
+diff --git a/zig/kernels/hip/muse_glimmer/attention.hpp b/zig/kernels/hip/muse_glimmer/attention.hpp
+index 39f2ca97f..00f4fc815 100644
+--- a/zig/kernels/hip/muse_glimmer/attention.hpp
++++ b/zig/kernels/hip/muse_glimmer/attention.hpp
+@@ -59,15 +59,25 @@ __device__ __forceinline__ long long page_base(unsigned pg, unsigned count, int
+ 
+ __device__ __forceinline__ float sigmoid(float x) { return 1.f / (1.f + __expf(-x)); }
+ 
+-// The bf16 lanes of a V^T fragment whose keys k .. k + 7 lie in [lo, P]; the others read 0.
++__device__ __forceinline__ bool key_visible(int key, int lo, int P, int tbase, uint64_t tmask) {
++    if (key < lo || key > P) return false;
++    if (tmask && key >= tbase) {
++        const int d = key - tbase;
++        return d < 64 && ((tmask >> d) & 1ULL) != 0ULL;
++    }
++    return true;
++}
++
++// The bf16 lanes of a V^T fragment whose keys k .. k + 7 are visible; the others read 0.
+ template <class F>
+-__device__ __forceinline__ bf16x8 keep_keys(bf16x8 f, int k, int lo, int P) {
++__device__ __forceinline__ bf16x8 keep_keys(bf16x8 f, int k, int lo, int P, int tbase = 0, uint64_t tmask = 0ULL) {
+     if constexpr (F::keep_masked_v) return f;
+     u32x4 w = __builtin_bit_cast(u32x4, f);
+ #pragma unroll
+     for (int i = 0; i < 4; ++i) {
+         const int a = k + 2 * i;
+-        w[i] &= (a >= lo && a <= P ? 0xffffu : 0u) | (a + 1 >= lo && a + 1 <= P ? 0xffff0000u : 0u);
++        w[i] &= (key_visible(a, lo, P, tbase, tmask) ? 0xffffu : 0u) |
++                (key_visible(a + 1, lo, P, tbase, tmask) ? 0xffff0000u : 0u);
+     }
+     return __builtin_bit_cast(bf16x8, w);
+ }
+@@ -80,7 +90,7 @@ constexpr int kDs = 0x100, kVm = 0x020;
+ // read issued one key block ahead. A tile the row sees none of leaves m, l and o unchanged bit for bit.
+ template <bool PART, class F, int KM, CacheFmt C, class KF, class VF, class SF>
+ __device__ __forceinline__ void tile_step(const bf16x8 (&qf)[8], f32x8 (&o)[8], float& m, float& l, int k0, int lo, int P,
+-                                          float sl, KF kf, VF vf, SF sf) {
++                                          float sl, KF kf, VF vf, SF sf, int tbase = 0, uint64_t tmask = 0ULL) {
+     const int hi = (threadIdx.x & 31) >> 4;
+     decltype(vf(0, 0)) vc[8];
+ #pragma unroll
+@@ -108,7 +118,7 @@ __device__ __forceinline__ void tile_step(const bf16x8 (&qf)[8], f32x8 (&o)[8],
+ #pragma unroll
+             for (int i = 0; i < 8; ++i) {
+                 const int key = k0 + 16 * b + 8 * hi + i;
+-                if (key < lo || key > P) s[b][i] = -INFINITY;
++                if (!key_visible(key, lo, P, tbase, tmask)) s[b][i] = -INFINITY;
+             }
+     }
+     float tm = -INFINITY;
+@@ -144,7 +154,7 @@ __device__ __forceinline__ void tile_step(const bf16x8 (&qf)[8], f32x8 (&o)[8],
+ #pragma unroll
+                 for (int i = 0; i < 8; ++i) {
+                     const int key = k0 + 16 * b + 8 * hi + i;
+-                    if (key < lo || key > P) pv[i] = 0.f;  // an unwritten key's scale may be NaN
++                    if (!key_visible(key, lo, P, tbase, tmask)) pv[i] = 0.f;  // an unwritten key's scale may be NaN
+                 }
+             }
+             pf = pack8(pv);
+@@ -160,7 +170,7 @@ __device__ __forceinline__ void tile_step(const bf16x8 (&qf)[8], f32x8 (&o)[8],
+ #pragma unroll
+         for (int j = 0; j < 8; ++j) {
+             bf16x8 v = as_bf16<C>(vc[j]);
+-            if constexpr (PART) v = keep_keys<F>(v, k0 + 16 * b + 8 * hi, lo, P);
++            if constexpr (PART) v = keep_keys<F>(v, k0 + 16 * b + 8 * hi, lo, P, tbase, tmask);
+             o[j] = mma(v, pf, o[j]);
+         }
+         if (b < 3) {
+@@ -172,9 +182,11 @@ __device__ __forceinline__ void tile_step(const bf16x8 (&qf)[8], f32x8 (&o)[8],
+ 
+ template <class F, int KM, CacheFmt C, class KF, class VF, class SF = NoScale>
+ __device__ __forceinline__ void tile(const bf16x8 (&qf)[8], f32x8 (&o)[8], float& m, float& l, int k0, int lo, int P, float sl,
+-                                     KF kf, VF vf, SF sf = {}) {
+-    if (k0 >= lo && k0 + 63 <= P) tile_step<false, F, KM, C>(qf, o, m, l, k0, lo, P, sl, kf, vf, sf);
+-    else tile_step<true, F, KM, C>(qf, o, m, l, k0, lo, P, sl, kf, vf, sf);
++                                     KF kf, VF vf, SF sf = {}, int tbase = 0, uint64_t tmask = 0ULL) {
++    if (k0 >= lo && k0 + 63 <= P && (!tmask || k0 + 63 < tbase))
++        tile_step<false, F, KM, C>(qf, o, m, l, k0, lo, P, sl, kf, vf, sf);
++    else
++        tile_step<true, F, KM, C>(qf, o, m, l, k0, lo, P, sl, kf, vf, sf, tbase, tmask);
+ }
+ 
+ // The last tile a row at P reads; Exact reads through P, the drop control stops a tile short.
+@@ -186,12 +198,12 @@ __device__ __forceinline__ int last_tile(int P) {
+ // A tile with K from the staged LDS page and V^T straight from the V page at vbase.
+ template <CacheFmt C, class F, class A>
+ __device__ __forceinline__ void lds_tile(const A& a, const bf16x8 (&qf)[8], f32x8 (&o)[8], float& m, float& l, int k0, int lo, int P,
+-                                         const u32x4* sK, long long vbase, const u32x4* sS) {
++                                         const u32x4* sK, long long vbase, const u32x4* sS, int tbase = 0, uint64_t tmask = 0ULL) {
+     const int lane = threadIdx.x & 31;
+     const auto kf = [&](int b, int st) { return __builtin_bit_cast(bf16x8, sK[(8 * b + st) * 32 + lane]); };
+     const auto vf = [&](int b, int j) { return page_frag<C>(a.vpool, vbase, 4 * j + b); };
+-    if constexpr (C != CacheFmt::Bf16) tile<F, kDs, C>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf, LdsScale{reinterpret_cast<const float*>(sS)});
+-    else tile<F, kDs, C>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf);
++    if constexpr (C != CacheFmt::Bf16) tile<F, kDs, C>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf, LdsScale{reinterpret_cast<const float*>(sS)}, tbase, tmask);
++    else tile<F, kDs, C>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf, NoScale{}, tbase, tmask);
+ }
+ 
+ __device__ __forceinline__ void load_q(const __bf16* q, int q_ld, int row, int kvh, bf16x8 (&qf)[8]) {
+@@ -338,7 +350,11 @@ template <class F, CacheFmt C>
+ __device__ __forceinline__ void decode(const DecodeArgs& a) {
+     const int row = blockIdx.z, kvh = blockIdx.y, wave = threadIdx.x >> 5;
+     const RowMeta mt = a.meta[row];
+-    const int P = mt.pos, lo = row_lo(P, a.window), Ck = chunk_keys(P, a.window);
++    const int P = mt.pos;
++    const int rpos = a.rope_pos ? a.rope_pos[row] : P;
++    const int lo = row_lo(rpos, a.window), Ck = chunk_keys(P, a.window);
++    const int tbase = a.tree_base ? a.tree_base[row] : 0;
++    const uint64_t tmask = a.tree_mask ? a.tree_mask[row] : 0ULL;
+     const int j = blockIdx.x * 4 + wave;
+     const int c = lo / Ck + j;
+     if (c > P / Ck) return;
+@@ -356,8 +372,8 @@ __device__ __forceinline__ void decode(const DecodeArgs& a) {
+         const long long base = page_base(page_of(table, a.wrap, k0), a.count, kvh);
+         const auto kf = [&](int b, int s) { return as_bf16<C>(page_frag<C>(a.kpool, base, 8 * b + s)); };
+         const auto vf = [&](int b, int jj) { return page_frag<C>(a.vpool, base, 4 * jj + b); };
+-        if constexpr (C != CacheFmt::Bf16) tile<F, kVm, C>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf, PoolScale{a.kscale + base / kD, a.vscale + base / kD});
+-        else tile<F, kVm, C>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf);
++        if constexpr (C != CacheFmt::Bf16) tile<F, kVm, C>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf, PoolScale{a.kscale + base / kD, a.vscale + base / kD}, tbase, tmask);
++        else tile<F, kVm, C>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf, NoScale{}, tbase, tmask);
+     }
+     store_partial(a, row, kvh, j, m, l, o);
+ }
+@@ -372,13 +388,17 @@ __device__ __forceinline__ void verify(const DecodeArgs& a) {
+     const int kvh = blockIdx.y, wave = threadIdx.x >> 5;
+     const int2 g = a.groups[blockIdx.z];
+     const RowMeta first = a.meta[g.x];
+-    const int glo = row_lo(first.pos, a.window), S = super_keys(a.window);
++    const int glo = row_lo(a.tree_base ? a.tree_base[g.x] : first.pos, a.window), S = super_keys(a.window);
+     const int sc = glo / S + blockIdx.x;
+     const int plast = a.meta[g.x + g.y - 1].pos;
+     if (sc * S > plast) return;
+     const bool live = wave < g.y;
+     const int row = g.x + min(wave, g.y - 1);
+-    const int P = a.meta[row].pos, lo = row_lo(P, a.window), Ck = chunk_keys(P, a.window), tl = last_tile<F>(P);
++    const int P = a.meta[row].pos;
++    const int rpos = a.rope_pos ? a.rope_pos[row] : P;
++    const int lo = row_lo(rpos, a.window), Ck = chunk_keys(P, a.window), tl = last_tile<F>(P);
++    const int tbase = a.tree_base ? a.tree_base[row] : 0;
++    const uint64_t tmask = a.tree_mask ? a.tree_mask[row] : 0ULL;
+     const unsigned* table = a.tables + static_cast<long long>(first.seq) * a.table_ld;
+     bf16x8 qf[8];
+     load_q(a.q, a.q_ld, row, kvh, qf);
+@@ -412,7 +432,7 @@ __device__ __forceinline__ void verify(const DecodeArgs& a) {
+             }
+             cur = k0 / Ck;
+         }
+-        if (t <= tl) lds_tile<C, F>(a, qf, o, m, l, k0, lo, P, sK, vbase, sS);
++        if (t <= tl) lds_tile<C, F>(a, qf, o, m, l, k0, lo, P, sK, vbase, sS, tbase, tmask);
+     }
+     if (cur >= 0) store_partial(a, row, kvh, cur - lo / Ck, m, l, o);
+ }
+@@ -426,7 +446,9 @@ __device__ __forceinline__ void merge(const MergeArgs& a) {
+     __shared__ float smax[4], sl[4], so[4][kD];
+     const int h = blockIdx.x, row = blockIdx.y, d = threadIdx.x & 127, gq = threadIdx.x >> 7;
+     const int P = a.meta[row].pos;
+-    const int n = row_chunks(P, a.window) - (F::merge_drop_last ? 1 : 0);
++    const int lo = row_lo(a.rope_pos ? a.rope_pos[row] : P, a.window);
++    const int Ck = chunk_keys(P, a.window);
++    const int n = (P / Ck - lo / Ck + 1) - (F::merge_drop_last ? 1 : 0);
+     const long long slot = (static_cast<long long>(row) * kHeads + h) * a.max_chunks;
+     float M = -INFINITY;
+     for (int j = gq; j < n; j += 4) M = fmaxf(M, a.part_ml[(slot + j) * 2]);
+@@ -480,7 +502,9 @@ template <class F, bool WHT = false>
+ __device__ __forceinline__ void merge128(const MergeArgs& a) {
+     const int h = blockIdx.x, row = blockIdx.y, d = threadIdx.x;
+     const int P = a.meta[row].pos;
+-    const int n = row_chunks(P, a.window) - (F::merge_drop_last ? 1 : 0);
++    const int lo = row_lo(a.rope_pos ? a.rope_pos[row] : P, a.window);
++    const int Ck = chunk_keys(P, a.window);
++    const int n = (P / Ck - lo / Ck + 1) - (F::merge_drop_last ? 1 : 0);
+     const long long slot = (static_cast<long long>(row) * kHeads + h) * a.max_chunks;
+     float v = 0.f;
+     if (n == 1 && a.part_ml[slot * 2] > -INFINITY) {
+diff --git a/zig/kernels/hip/muse_glimmer/attention_abi.hpp b/zig/kernels/hip/muse_glimmer/attention_abi.hpp
+index e58bcc89c..e45191c6c 100644
+--- a/zig/kernels/hip/muse_glimmer/attention_abi.hpp
++++ b/zig/kernels/hip/muse_glimmer/attention_abi.hpp
+@@ -60,6 +60,9 @@ struct DecodeArgs {
+     int window, max_chunks;
+     float scale_log2;
+     int pad;
++    const uint64_t* tree_mask;  // optional [rows]: bit j (0..63) set iff tree key tree_base[r] + j is visible
++    const int* tree_base;       // optional [rows]: p0 of the row's tree
++    const int* rope_pos;        // optional [rows]: logical position p0 + depth[r] (null: meta[r].pos)
+ };
+ 
+ struct MergeArgs {
+@@ -69,6 +72,7 @@ struct MergeArgs {
+     const __bf16* gate;  // optional [rows][g_ld]
+     __bf16* out;         // [rows][o_ld]
+     int g_ld, o_ld, window, max_chunks;
++    const int* rope_pos;  // optional [rows]: logical position p0 + depth[r] (null: meta[r].pos)
+ };
+ 
+ struct KvWriteArgs {
+diff --git a/zig/kernels/hip/muse_glimmer/nvfp4_prefill.hip b/zig/kernels/hip/muse_glimmer/nvfp4_prefill.hip
+index a3d64d4bd..785f3b522 100644
+--- a/zig/kernels/hip/muse_glimmer/nvfp4_prefill.hip
++++ b/zig/kernels/hip/muse_glimmer/nvfp4_prefill.hip
+@@ -46,6 +46,18 @@ extern "C" __global__ __launch_bounds__(THREADS) TF_MG_PRE_WAVES void tf_mg_pre_
+ #endif
+ }
+ 
++extern "C" __global__ __launch_bounds__(32 * TALL) TF_MG_PRE_WAVES void tf_mg_pre_gemm_fp8_tall(Args a) {
++#if TF_DEVICE_WMMA_GFX12
++    gemm<false, true, Exact, TALL>(a);
++#endif
++}
++
++extern "C" __global__ __launch_bounds__(32 * TALL) TF_MG_PRE_WAVES void tf_mg_pre_swiglu_fp8_tall(Args a) {
++#if TF_DEVICE_WMMA_GFX12
++    gemm<true, true, Exact, TALL>(a);
++#endif
++}
++
+ extern "C" __global__ __launch_bounds__(256) void tf_mg_pre_quant_rows(const uint16_t* x, int ldx, int k, uint8_t* q, float* sc) {
+ #if TF_DEVICE_WMMA_GFX12
+     quant_rows(x, ldx, k, q, sc);
+diff --git a/zig/kernels/hip/muse_glimmer/nvfp4_prefill.hpp b/zig/kernels/hip/muse_glimmer/nvfp4_prefill.hpp
+index 275b14546..aab4b8024 100644
+--- a/zig/kernels/hip/muse_glimmer/nvfp4_prefill.hpp
++++ b/zig/kernels/hip/muse_glimmer/nvfp4_prefill.hpp
+@@ -152,11 +152,11 @@ struct Codes<false> {
+ // products (ops/elementwise.hpp's tf_silu_mul on bf16 operands). F8: the FP8 arm.
+ template <bool PAIR, bool F8, bool REC, class Fault, int NW>
+ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s_t (*ws)[NK * 8 * 32]) {
+-    static_assert(NW == 8 || (NW == TALL && !F8));
++    static_assert(NW == 8 || NW == TALL);
+     constexpr bool WHOLE = NW == 8;  // a thread unpacks both scale groups of its 32 K, or one of them
+     constexpr int WN = 1;
+     constexpr int BM = 32 * NW, BAND = (WHOLE || PAIR) ? 4 : 1;
+-    constexpr bool DBLX = !F8;
++    constexpr bool DBLX = true;
+     constexpr int WM = NW / WN;
+     constexpr int TM = BM / WM / 16;
+     constexpr int TN = BN / WN / 16;
+@@ -288,7 +288,7 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
+ 
+         auto run_step = [&](int rel, int buf, bool has_next, bool has_w2) {
+             float s0 = 0.f, s1 = 0.f;
+-            if constexpr (!F8 && !WHOLE && REC) {
++            if constexpr (!WHOLE && REC) {
+                 BV bv[2];
+                 bv[0] = __builtin_bit_cast(BV, ws[buf][nb_of(0) * 32 + lane]);
+ #pragma unroll
+@@ -305,8 +305,12 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
+                         if ((j & 1) == 0) __builtin_amdgcn_sched_barrier(0);
+ #pragma unroll
+                         for (int i = 0; i < TM; ++i) {
+-                            const bf16x8 av = __builtin_bit_cast(bf16x8, rx[cur][i]);
+-                            acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av, bv[bcur], acc[i][j]);
++                            if constexpr (F8) {
++                                acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx[cur][i], bv[bcur], acc[i][j]);
++                            } else {
++                                const bf16x8 av = __builtin_bit_cast(bf16x8, rx[cur][i]);
++                                acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av, bv[bcur], acc[i][j]);
++                            }
+                         }
+                     }
+                     __builtin_amdgcn_sched_barrier(0);
+diff --git a/zig/kernels/hip/muse_glimmer/text.hip b/zig/kernels/hip/muse_glimmer/text.hip
+index 6f368f209..ecc91928b 100644
+--- a/zig/kernels/hip/muse_glimmer/text.hip
++++ b/zig/kernels/hip/muse_glimmer/text.hip
+@@ -429,6 +429,7 @@ struct QkKvArgs {
+     int table_ld, wrap;
+     unsigned count;
+     int pad;
++    const int* rope_pos;  // optional [rows]: logical RoPE position (null: meta[row].x)
+ };
+ 
+ extern "C" __global__ void __launch_bounds__(kHeadDim) tf_mg_qk_kv(QkKvArgs a) {
+@@ -452,7 +453,8 @@ extern "C" __global__ void __launch_bounds__(kHeadDim) tf_mg_qk_kv(QkKvArgs a) {
+     if (a.inv) {
+         y[t] = scaled;
+         __syncthreads();
+-        const float f = static_cast<float>(mt.x) * a.inv[t & 63];
++        const int rpos = a.rope_pos ? a.rope_pos[row] : mt.x;
++        const float f = static_cast<float>(rpos) * a.inv[t & 63];
+         const float c = cosf(f), s = sinf(f);
+         out = t < 64 ? scaled * c - y[t + 64] * s : scaled * c + y[t - 64] * s;
+     }
+@@ -527,6 +529,7 @@ struct QkKvI8Args {
+     int table_ld, wrap;
+     unsigned count;
+     int pad;
++    const int* rope_pos;  // optional [rows]: logical RoPE position (null: meta[row].x)
+ };
+ 
+ extern "C" __global__ void __launch_bounds__(kHeadDim) tf_mg_qk_kv_i8_wht(QkKvI8Args a) {
+@@ -550,7 +553,8 @@ extern "C" __global__ void __launch_bounds__(kHeadDim) tf_mg_qk_kv_i8_wht(QkKvI8
+     if (a.inv) {
+         smem[t] = scaled;
+         __syncthreads();
+-        const float f = static_cast<float>(mt.x) * a.inv[t & 63];
++        const int rpos = a.rope_pos ? a.rope_pos[row] : mt.x;
++        const float f = static_cast<float>(rpos) * a.inv[t & 63];
+         const float c = cosf(f), s = sinf(f);
+         out = t < 64 ? scaled * c - smem[t + 64] * s : scaled * c + smem[t - 64] * s;
+         __syncthreads();
+@@ -578,4 +582,63 @@ extern "C" __global__ void __launch_bounds__(kHeadDim) tf_mg_qk_kv_i8_wht(QkKvI8
+     if (t == 0) a.vscale[base / kHeadDim + slot] = vamax / 127.f;
+ }
+ 
++// Non-prefix tree KV compaction: copies up to 16 accepted slots src[j] -> dst[j] in ascending order across all layers.
++struct KvCompactArgs {
++    const uint64_t* kpools;   // [layers] device pointers to layer K pools
++    const uint64_t* vpools;   // [layers] device pointers to layer V pools
++    const uint64_t* kscales;  // [layers] device pointers to layer kscale (i8 only, else null)
++    const uint64_t* vscales;  // [layers] device pointers to layer vscale (i8 only, else null)
++    const unsigned* table;    // slot's page table row
++    int wrap;                 // >0: sliding ring modulo wrap; 0: global full table
++    unsigned count;           // pages per KV head in each layer pool
++    int moves;                // 1..16 entries in src/dst
++    int pad;
++    int dst[16];              // absolute destination positions (strictly ascending, dst[j] < src[j])
++    int src[16];              // absolute source positions
++};
++
++extern "C" __global__ void __launch_bounds__(kHeadDim) tf_mg_kv_compact_bf16(KvCompactArgs a) {
++    const int layer = blockIdx.x, kvh = blockIdx.y, t = threadIdx.x;
++    B* kp = reinterpret_cast<B*>(a.kpools[layer]);
++    B* vp = reinterpret_cast<B*>(a.vpools[layer]);
++    for (int j = 0; j < a.moves; ++j) {
++        const int sp = a.src[j], dp = a.dst[j];
++        int spg = sp >> 6, dpg = dp >> 6;
++        if (a.wrap > 0) {
++            spg %= a.wrap;
++            dpg %= a.wrap;
++        }
++        const long long sbase = (static_cast<long long>(kvh) * a.count + a.table[spg]) * (64 * kHeadDim);
++        const long long dbase = (static_cast<long long>(kvh) * a.count + a.table[dpg]) * (64 * kHeadDim);
++        const int sslot = sp & 63, dslot = dp & 63;
++        kp[dbase + kv_k_at(dslot, t)] = kp[sbase + kv_k_at(sslot, t)];
++        vp[dbase + kv_v_at(dslot, t)] = vp[sbase + kv_v_at(sslot, t)];
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(kHeadDim) tf_mg_kv_compact_i8(KvCompactArgs a) {
++    const int layer = blockIdx.x, kvh = blockIdx.y, t = threadIdx.x;
++    int8_t* kp = reinterpret_cast<int8_t*>(a.kpools[layer]);
++    int8_t* vp = reinterpret_cast<int8_t*>(a.vpools[layer]);
++    float* ks = reinterpret_cast<float*>(a.kscales[layer]);
++    float* vs = reinterpret_cast<float*>(a.vscales[layer]);
++    for (int j = 0; j < a.moves; ++j) {
++        const int sp = a.src[j], dp = a.dst[j];
++        int spg = sp >> 6, dpg = dp >> 6;
++        if (a.wrap > 0) {
++            spg %= a.wrap;
++            dpg %= a.wrap;
++        }
++        const long long sbase = (static_cast<long long>(kvh) * a.count + a.table[spg]) * (64 * kHeadDim);
++        const long long dbase = (static_cast<long long>(kvh) * a.count + a.table[dpg]) * (64 * kHeadDim);
++        const int sslot = sp & 63, dslot = dp & 63;
++        kp[dbase + kv_k_at(dslot, t)] = kp[sbase + kv_k_at(sslot, t)];
++        vp[dbase + kv_v_at(dslot, t)] = vp[sbase + kv_v_at(sslot, t)];
++        if (t == 0) {
++            ks[dbase / kHeadDim + dslot] = ks[sbase / kHeadDim + sslot];
++            vs[dbase / kHeadDim + dslot] = vs[sbase / kHeadDim + sslot];
++        }
++    }
++}
++
+ #include "muse_glimmer/text_qk_row.hpp"
+diff --git a/zig/kernels/hip/muse_glimmer/text_qk_row.hpp b/zig/kernels/hip/muse_glimmer/text_qk_row.hpp
+index 1a12bc488..18d2de4f7 100644
+--- a/zig/kernels/hip/muse_glimmer/text_qk_row.hpp
++++ b/zig/kernels/hip/muse_glimmer/text_qk_row.hpp
+@@ -50,7 +50,8 @@ extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_qk_kv_row(QkKvArgs
+     const int2 mt = a.meta[row];
+     if (a.inv) {
+         if (tid < 64) {
+-            const float f = static_cast<float>(mt.x) * a.inv[tid];
++            const int rpos = a.rope_pos ? a.rope_pos[row] : mt.x;
++            const float f = static_cast<float>(rpos) * a.inv[tid];
+             rc[tid] = cosf(f);
+             rs[tid] = sinf(f);
+         }
+@@ -129,7 +130,8 @@ extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_qk_kv_i8_wht_row(Qk
+     const int2 mt = a.meta[row];
+     if (a.inv) {
+         if (tid < 64) {
+-            const float f = static_cast<float>(mt.x) * a.inv[tid];
++            const int rpos = a.rope_pos ? a.rope_pos[row] : mt.x;
++            const float f = static_cast<float>(rpos) * a.inv[tid];
+             rc[tid] = cosf(f);
+             rs[tid] = sinf(f);
+         }
+diff --git a/zig/kernels/hip/quant/nvfp4_fp8.hip b/zig/kernels/hip/quant/nvfp4_fp8.hip
+index 91734b9b1..07e09ae0d 100644
+--- a/zig/kernels/hip/quant/nvfp4_fp8.hip
++++ b/zig/kernels/hip/quant/nvfp4_fp8.hip
+@@ -26,18 +26,54 @@ extern "C" __global__ __launch_bounds__(256, 2) void tf_nv4_f16_pair(tf::rocm::N
+ #endif
+ }
+ 
++extern "C" __global__ __launch_bounds__(128, 4) void tf_nv4_f16_w4(tf::rocm::Nv4Fp8Args a) {
++#if TF_DEVICE_WMMA_GFX12
++    tf::rocm::nv4_fp8_lds128<1, false, 4>(a);
++#endif
++}
++
++extern "C" __global__ __launch_bounds__(64, 4) void tf_nv4_f16_w2(tf::rocm::Nv4Fp8Args a) {
++#if TF_DEVICE_WMMA_GFX12
++    tf::rocm::nv4_fp8_lds128<1, false, 2>(a);
++#endif
++}
++
+ extern "C" __global__ __launch_bounds__(256, 2) void tf_nv4_f32(tf::rocm::Nv4Fp8Args a) {
+ #if TF_DEVICE_WMMA_GFX12
+     tf::rocm::nv4_fp8_lds128<2, false, 8>(a);
+ #endif
+ }
+ 
++extern "C" __global__ __launch_bounds__(128, 4) void tf_nv4_f32_w4(tf::rocm::Nv4Fp8Args a) {
++#if TF_DEVICE_WMMA_GFX12
++    tf::rocm::nv4_fp8_lds128<2, false, 4>(a);
++#endif
++}
++
++extern "C" __global__ __launch_bounds__(64, 4) void tf_nv4_f32_w2(tf::rocm::Nv4Fp8Args a) {
++#if TF_DEVICE_WMMA_GFX12
++    tf::rocm::nv4_fp8_lds128<2, false, 2>(a);
++#endif
++}
++
+ extern "C" __global__ __launch_bounds__(256, 2) void tf_nv4_f32_pair(tf::rocm::Nv4Fp8Args a) {
+ #if TF_DEVICE_WMMA_GFX12
+     tf::rocm::nv4_fp8_lds128<2, true, 8>(a);
+ #endif
+ }
+ 
++extern "C" __global__ __launch_bounds__(128, 2) void tf_nv4_f48_w4(tf::rocm::Nv4Fp8Args a) {
++#if TF_DEVICE_WMMA_GFX12
++    tf::rocm::nv4_fp8_lds128<3, false, 4>(a);
++#endif
++}
++
++extern "C" __global__ __launch_bounds__(128, 2) void tf_nv4_f48_pair(tf::rocm::Nv4Fp8Args a) {
++#if TF_DEVICE_WMMA_GFX12
++    tf::rocm::nv4_fp8_lds128<3, true, 4>(a);
++#endif
++}
++
+ extern "C" __global__ __launch_bounds__(256, 2) void tf_nv4_f64(tf::rocm::Nv4Fp8Args a) {
+ #if TF_DEVICE_WMMA_GFX12
+     tf::rocm::nv4_fp8_dtvb<4, 4, 2, 1, 2, false>(a);
+diff --git a/zig/kernels/hip/quant/nvfp4_fp8.hpp b/zig/kernels/hip/quant/nvfp4_fp8.hpp
+index dce6489cd..28b73f5dd 100644
+--- a/zig/kernels/hip/quant/nvfp4_fp8.hpp
++++ b/zig/kernels/hip/quant/nvfp4_fp8.hpp
+@@ -354,21 +354,20 @@ __device__ __forceinline__ void nv4_fp8_lds128(const Nv4Fp8Args& a) {
+     const int hh = c8 >> 2;
+     const int ql = (c8 >> 1) & 1;
+     const int kk_x = hh * 2 + (c8 & 1);
+-    const int r16_0 = lrow0 & 15;
+-    const int mt0 = lrow0 >> 4;
+-    const int dst0_base = ((mt0 * 2 + ql) * 4 + kk_x) * 32 + (r16_0 ^ (ql * 4 + kk_x));
+-    const int dst1_base = dst0_base + 16;
+-    const int dst_step = (ROWS_STEP >> 4) * 256;
+     const int x_col_byte0 = hh * 128 + (c8 & 3) * 16;
+ 
+     const uint8_t* xsrc[KPER];
+     bool xlive[KPER];
++    int dst0[KPER];
+ #pragma unroll
+     for (int i = 0; i < KPER; ++i) {
+         const int lr = lrow0 + i * ROWS_STEP;
+         const int grow = row0 + lr;
+         xlive[i] = (lr < BM) && (grow < a.m);
+         xsrc[i] = a.x + static_cast<long long>(xlive[i] ? grow : 0) * a.k + x_col_byte0;
++        const int r16 = lr & 15;
++        const int mt = lr >> 4;
++        dst0[i] = ((mt * 2 + ql) * 4 + kk_x) * 32 + (r16 ^ (ql * 4 + kk_x));
+     }
+ 
+     nv4f_u32x4 xstage[KPER];
+@@ -385,8 +384,8 @@ __device__ __forceinline__ void nv4_fp8_lds128(const Nv4Fp8Args& a) {
+ #pragma unroll
+         for (int i = 0; i < KPER; ++i) {
+             if (lrow0 + i * ROWS_STEP < BM) {
+-                xs[buf][dst0_base + i * dst_step] = nv4f_u32x2{xstage[i][0], xstage[i][1]};
+-                xs[buf][dst1_base + i * dst_step] = nv4f_u32x2{xstage[i][2], xstage[i][3]};
++                xs[buf][dst0[i]] = nv4f_u32x2{xstage[i][0], xstage[i][1]};
++                xs[buf][dst0[i] + 16] = nv4f_u32x2{xstage[i][2], xstage[i][3]};
+             }
+         }
+     };
+diff --git a/zig/src/core/lanes/draft_tree.zig b/zig/src/core/lanes/draft_tree.zig
+index 0ce734041..2b9ce4365 100644
+--- a/zig/src/core/lanes/draft_tree.zig
++++ b/zig/src/core/lanes/draft_tree.zig
+@@ -247,14 +247,44 @@ fn logitAt(c: Candidates, r: usize, j: usize) f32 {
+     return @bitCast(ids(c, r)[c.layout.logits + j]);
+ }
+ 
++fn treeBranch() usize {
++    if (std.c.getenv("TF_MG_TREE_BRANCH")) |v| {
++        const s = std.mem.sliceTo(v, 0);
++        if (std.fmt.parseInt(usize, s, 10)) |n| return @max(1, @min(8, n)) else |_| {}
++    }
++    return branch;
++}
++
++fn treeScale() f64 {
++    if (std.c.getenv("TF_MG_TREE_SCALE")) |v| {
++        const s = std.mem.sliceTo(v, 0);
++        if (std.fmt.parseFloat(f64, s)) |x| {
++            if (std.math.isFinite(x) and x > 0.05) return x;
++        } else |_| {}
++    }
++    return scale;
++}
++
++fn treeEdgeWeight() f64 {
++    if (std.c.getenv("TF_MG_TREE_EDGE")) |v| {
++        const s = std.mem.sliceTo(v, 0);
++        if (std.fmt.parseFloat(f64, s)) |x| {
++            if (std.math.isFinite(x) and x >= 0.0) return x;
++        } else |_| {}
++    }
++    return edge_weight;
++}
++
+ /// Row `r`'s candidates after `pred` as log-chances: softmax of (unary + edge x selector) / scale.
+ fn chancesAfter(c: Candidates, r: usize, pred: u32, out: *[lp_top]f64) !void {
+     try checkRow(c, r);
+     const row = if (c.table) tableRow(c, r, pred) else null;
++    const ew = treeEdgeWeight();
++    const sc = treeScale();
+     var most: f64 = -std.math.inf(f64);
+     for (0..c.topk) |j| {
+-        const s = try score(c, r, pred, row, j, edge_weight);
+-        const v = drawn(c, r, idAt(c, r, j), s) / @as(f64, if (c.table) 1 else scale);
++        const s = try score(c, r, pred, row, j, ew);
++        const v = drawn(c, r, idAt(c, r, j), s) / @as(f64, if (c.table) 1 else sc);
+         if (std.math.isNan(v) or v == std.math.inf(f64)) return error.ProposalNonfinite;
+         out[j] = v;
+         most = @max(most, v);
+@@ -302,8 +332,9 @@ fn growImpl(
+     trace: if (traced) *GrowTrace else void,
+ ) !usize {
+     const Open = struct { cost: f64, parent: i32, token: u32, row: usize, own: f64 };
++    const br = treeBranch();
+ 
+-    var open: [branch * (most_window + 1)]Open = undefined;
++    var open: [8 * (most_window + 1)]Open = undefined;
+     var n_open: usize = 0;
+     var count: usize = 0;
+     var pred = pending;
+@@ -322,7 +353,7 @@ fn growImpl(
+                     return v[a] > v[b] or (v[a] == v[b] and a < b);
+                 }
+             }.more);
+-            for (order[0..@min(branch, c.topk)]) |j| {
++            for (order[0..@min(br, c.topk)]) |j| {
+                 if (!std.math.isFinite(lc[j]) or n_open == open.len) break;
+                 open[n_open] = .{ .cost = path - lc[j], .parent = parent, .token = idAt(c, row, j), .row = row, .own = lc[j] };
+                 if (comptime traced) {
+@@ -447,7 +478,8 @@ test "DSpine table: each row's pick follows its sender's row; unary logits alone
+ }
+ 
+ fn expectGrowTrace(comptime most_window: usize, c: Candidates, pending: u32, rows: usize, most: usize, capture: *const GrowTrace) !void {
+-    var open: [branch * (most_window + 1)]GrowNode = undefined;
++    const br = treeBranch();
++    var open: [8 * (most_window + 1)]GrowNode = undefined;
+     var n_open: usize = 0;
+     var count: usize = 0;
+     var event: usize = 0;
+@@ -466,7 +498,7 @@ fn expectGrowTrace(comptime most_window: usize, c: Candidates, pending: u32, row
+                     return v[a] > v[b] or (v[a] == v[b] and a < b);
+                 }
+             }.more);
+-            for (order[0..@min(branch, c.topk)]) |j| {
++            for (order[0..@min(br, c.topk)]) |j| {
+                 if (!std.math.isFinite(lc[j]) or n_open == open.len) break;
+                 const inserted: GrowNode = .{ .sequence = @intCast(event), .cost = path - lc[j], .parent = parent, .token = idAt(c, row, j), .row = row, .own = lc[j] };
+                 try std.testing.expect(event < capture.len);
+diff --git a/zig/src/families/muse_glimmer/hip/draft.zig b/zig/src/families/muse_glimmer/hip/draft.zig
+index 475024084..17f67045a 100644
+--- a/zig/src/families/muse_glimmer/hip/draft.zig
++++ b/zig/src/families/muse_glimmer/hip/draft.zig
+@@ -178,6 +178,8 @@ pub const Taps = struct {
+             .taps = &t.spec,
+             .graphs = t.e.graphs_on,
+             .prior = &prior,
++            // Best-first draft trees up to 63 nodes (default 47 = 48 verify rows; override via TF_DRAFT_NODES / TF_NO_TREES).
++            .tree_nodes = 63,
+             // the assistant's noise block is always 16 rows: a shorter one changes even its first drafts
+             .full_block = true,
+         };
+diff --git a/zig/src/families/muse_glimmer/hip/engine.zig b/zig/src/families/muse_glimmer/hip/engine.zig
+index f46d9cde7..8886a9016 100644
+--- a/zig/src/families/muse_glimmer/hip/engine.zig
++++ b/zig/src/families/muse_glimmer/hip/engine.zig
+@@ -30,6 +30,8 @@ pub const Segment = struct {
+     slot: usize,
+     tokens: []const u32,
+     p0: usize,
++    /// Optional tree parent links [tokens.len] (-1 at root, 0 <= parents[r] < r); null: linear chain.
++    parents: ?[]const i32 = null,
+     /// Image rows (bf16 [n, hidden], already normed) replacing placeholder rows after the embedding norm.
+     splice: ?Splice = null,
+ };
+@@ -72,6 +74,12 @@ pub const Engine = struct {
+     round: Round = .{},
+     graphs: Graphs,
+     graphs_on: bool = true,
++    prefill_fp8: bool = true,
++    decode_bf16: bool = true,
++    decode_tail: bool = true,
++    tail_min_m: usize = 2,
++    profile_layer: bool = false,
++    profiled_once: bool = false,
+     chunk: usize,
+     window: usize,
+     taps: ?TapSink = null,
+@@ -111,6 +119,12 @@ pub const Engine = struct {
+         e.graphs = Graphs.init(a);
+         errdefer e.graphs.deinit();
+         e.graphs_on = dev.policy.graphsOn();
++        e.prefill_fp8 = if (std.c.getenv("TF_MG_HIP_PREFILL_FP8")) |v| v[0] != '0' else true;
++        e.decode_bf16 = if (std.c.getenv("TF_MG_HIP_DECODE_BF16")) |v| v[0] != '0' else true;
++        e.decode_tail = if (std.c.getenv("TF_MG_HIP_TAIL")) |v| v[0] != '0' else true;
++        e.tail_min_m = if (std.c.getenv("TF_MG_TAIL_MIN_M")) |v| std.fmt.parseInt(usize, std.mem.sliceTo(v, 0), 10) catch 17 else 17;
++        e.profile_layer = if (std.c.getenv("TF_MG_PROFILE_LAYER")) |v| v[0] != '0' else false;
++        e.profiled_once = false;
+         e.driver = try hip.Runtime.open();
+         errdefer e.driver.close();
+         _ = try hip.Device.kernelCaps(&e.driver, dev.index);
+@@ -160,6 +174,8 @@ pub const Engine = struct {
+         e.scratch.buffer = try DeviceBuffer.alloc(&e.driver, Scratch.bytes(chunk, o.window));
+         errdefer e.scratch.buffer.free();
+         _ = try Scratch.plan(chunk, o.window, &e.scratch);
++        const zero16: [16]u8 = @splat(0);
++        try e.scratch.buffer.upload(e.scratch.ticket - e.scratch.buffer.base(), &zero16);
+         e.meta = try hip.HostBuffer.alloc(&e.driver, plan.metaBytes(chunk));
+         errdefer e.meta.free();
+         e.cache_bytes = cache;
+@@ -220,14 +236,27 @@ pub const Engine = struct {
+         return .{ .l = &e.launcher, .bf16 = true, .stream = e.stream.handle, .arena = &e.arena };
+     }
+ 
+-    /// out = x times the records: prompt rows by BF16 GEMM, decode/verify rows by batch-invariant FP8 WMMA.
++    /// out = x times the records: prompt rows by W4A8 FP8 (or exact BF16), decode/verify by FP8 WMMA (or W4A16 BF16 when decode_bf16).
+     fn project(e: *Engine, x: u64, ps: []const ops.Proj, outs: []const u64, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi, gemm: bool, prequant: bool) !void {
+         if (!gemm) {
++            if (e.decode_bf16 and rows <= 32) {
++                var wp: [hip.nvfp4_wmma.most_parts]hip.nvfp4_wmma.Part = undefined;
++                for (ps, outs, 0..) |p, o, i| wp[i] = p.part(o);
++                return e.launcher.nvfp4_wmma.go(&e.driver, x, k, rows, k, wp[0..ps.len], epi, e.stream.handle);
++            }
+             var fp: [hip.nvfp4_fp8.most_parts]hip.nvfp4_fp8.Part = undefined;
+             for (ps, outs, 0..) |p, o, i| fp[i] = p.partFp8(o);
+             if (!prequant) try e.launcher.nvfp4_fp8.quantX(&e.driver, x, k, rows, k, e.scratch.xq, e.scratch.xsc, e.stream.handle);
+             return e.launcher.nvfp4_fp8.go(&e.driver, e.scratch.xq, e.scratch.xsc, rows, k, fp[0..ps.len], epi, e.stream.handle);
+         }
++        if (e.prefill_fp8) {
++            var fp: [hip.nvfp4_fp8.most_parts]hip.nvfp4_fp8.Part = undefined;
++            for (ps, outs, 0..) |p, o, i| fp[i] = p.partFp8(o);
++            if (!prequant) try e.launcher.nvfp4_fp8.quantX(&e.driver, x, k, rows, k, e.scratch.xq, e.scratch.xsc, e.stream.handle);
++            const a = try plan.gemmArgsFp8(e.scratch.xq, e.scratch.xsc, fp[0..ps.len], k, rows, epi);
++            if (epi == .swiglu) return e.pre.swigluFp8(&e.driver, a, e.stream.handle);
++            return e.pre.gemmFp8(&e.driver, a, e.stream.handle);
++        }
+         var wp: [hip.nvfp4_wmma.most_parts]hip.nvfp4_wmma.Part = undefined;
+         for (ps, outs, 0..) |p, o, i| wp[i] = p.part(o);
+         const a = try plan.gemmArgs(x, wp[0..ps.len], k, rows, epi);
+@@ -235,12 +264,24 @@ pub const Engine = struct {
+         try e.pre.gemm(&e.driver, a, e.stream.handle);
+     }
+ 
+-    /// o = x . p then h += rms(o)*pw; decode/verify fuses next-sublayer E4M3 quantization into (xq, xsc).
++    /// o = x . p then h += rms(o)*pw; fuses SandwichTail for W4A16 M<=32 or E4M3 quantization when FP8 is active.
+     fn projectAdd(e: *Engine, x: u64, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64, gemm: bool) !void {
+         const d = e.scratch;
+         const cfg = &e.w.config;
++        if (!gemm and e.decode_bf16 and e.decode_tail and rows >= e.tail_min_m and rows <= 32 and p.n == ops.tail_width) {
++            return e.ops.projectTail(e.stream, x, k, rows, p.part(d.o), .{
++                .h = d.h,
++                .pw = pw,
++                .nw = nw,
++                .x = d.x,
++                .ticket = d.ticket,
++                .peps = cfg.post_norm_eps,
++                .neps = cfg.rms_norm_eps,
++            });
++        }
+         try e.project(x, &.{p}, &.{d.o}, k, rows, .bf16, gemm, false);
+-        if (!gemm) return e.ops.postAddRmsQ8(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, d.xq, d.xsc, rows, c.hidden);
++        const use_q8 = (!gemm and !(e.decode_bf16 and rows <= 32)) or (gemm and e.prefill_fp8);
++        if (use_q8) return e.ops.postAddRmsQ8(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, d.xq, d.xsc, rows, c.hidden);
+         try e.ops.postAddRms(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, d.x, rows, c.hidden);
+     }
+ 
+@@ -272,22 +313,66 @@ pub const Engine = struct {
+         try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.slot), h + e.chunk * 8, rows * 4, e.stream.handle));
+         try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.meta), h + e.chunk * 12, rows * 8, e.stream.handle));
+         if (prompt) return;
++        var any_tree = false;
++        for (segments) |s| if (s.parents != null) {
++            any_tree = true;
++            break;
++        };
++        if (any_tree) {
++            var off: usize = 0;
++            for (segments) |s| {
++                const n_seg = s.tokens.len;
++                if (n_seg > 64) return error.Invalid;
++                var depths: [64]usize = undefined;
++                var masks: [64]u64 = undefined;
++                if (s.parents) |ps| {
++                    if (ps.len != n_seg or ps[0] != -1) return error.Invalid;
++                    depths[0] = 0;
++                    masks[0] = 1;
++                    for (1..n_seg) |r| {
++                        const p = ps[r];
++                        if (p < 0 or p >= @as(i32, @intCast(r))) return error.Invalid;
++                        const pu: usize = @intCast(p);
++                        depths[r] = depths[pu] + 1;
++                        masks[r] = masks[pu] | (@as(u64, 1) << @intCast(r));
++                    }
++                } else {
++                    for (0..n_seg) |r| {
++                        depths[r] = r;
++                        masks[r] = if (r == 63) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(r + 1)) - 1;
++                    }
++                }
++                for (0..n_seg) |r| {
++                    m.rope_pos[off + r] = @intCast(s.p0 + depths[r]);
++                    m.tree_base[off + r] = @intCast(s.p0);
++                    m.tree_mask[off + r] = masks[r];
++                }
++                off += n_seg;
++            }
++            const rp_off = e.chunk * 20 + round_rows * 8;
++            const tb_off = rp_off + round_rows * 4;
++            const tm_off = tb_off + round_rows * 4;
++            try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.rope_pos), h + rp_off, rows * 4, e.stream.handle));
++            try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.tree_base), h + tb_off, rows * 4, e.stream.handle));
++            try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.tree_mask), h + tm_off, rows * 8, e.stream.handle));
++        }
+         const n = try attn.buildGroups(m.rows[0..rows], m.groups);
+-        e.round = .{ .groups = @intCast(n), .verify = n < rows };
+-        e.round.chunks, e.round.supers = plan.plans(m.rows[0..rows]);
++        e.round = .{ .groups = @intCast(n), .verify = n < rows, .tree = any_tree };
++        e.round.chunks, e.round.supers = if (any_tree) plan.plansTree(m.rows[0..rows], m.rope_pos[0..rows], m.tree_base[0..rows]) else plan.plans(m.rows[0..rows]);
+         e.round.split = rows * @max(e.round.chunks[0], e.round.chunks[1]) > Scratch.units(e.window);
+         if (e.round.split) e.round.subs = try plan.splitRound(m.rows[0..rows], m.groups[0..n], Scratch.units(e.window), &e.round.parts);
+         try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.groups), h + e.chunk * 20, n * 8, e.stream.handle));
+     }
+ 
+     /// QK norms and RoPE into `qn` and layer `li`'s pages; a prompt chunk (`at`: its stream) into the wide ring.
+-    fn qkKv(e: *Engine, li: usize, inv: u64, rows: usize, at: ?usize) !void {
++    fn qkKv(e: *Engine, li: usize, inv: u64, rows: usize, at: ?usize, prompt: bool) !void {
+         const d = e.scratch;
+         const kind = kv.kindOf(li);
+         const pool = e.kv.pool(li, at != null);
+         const cfg = &e.w.config;
+         const tables = if (at) |slot| e.kv.promptRow(kind, slot) else e.kv.table(kind);
+         const table_ld: c_int = @intCast(if (at != null and kind == .ring) e.kv.plan.wide else e.kv.plan.ld(kind));
++        const rope_pos: u64 = if (!prompt and e.round.tree) d.rope_pos else 0;
+         switch (pool.cache) {
+             .bf16 => return e.ops.qkKv(e.stream, .{
+                 .q = d.q,
+@@ -304,6 +389,7 @@ pub const Engine = struct {
+                 .table_ld = table_ld,
+                 .wrap = @intCast(pool.wrap),
+                 .count = pool.count,
++                .rope_pos = rope_pos,
+             }, rows),
+             .i8_wht => return e.ops.qkKvI8Wht(e.stream, .{
+                 .q = d.q,
+@@ -322,9 +408,10 @@ pub const Engine = struct {
+                 .table_ld = table_ld,
+                 .wrap = @intCast(pool.wrap),
+                 .count = pool.count,
++                .rope_pos = rope_pos,
+             }, rows),
+             .fp8 => {
+-                try e.ops.qk(e.stream, d.q, d.k, d.pos, inv, cfg.qk_scale_factor, cfg.rms_norm_eps, d.qn, d.k, rows);
++                try e.ops.qk(e.stream, d.q, d.k, if (rope_pos != 0) rope_pos else d.pos, inv, cfg.qk_scale_factor, cfg.rms_norm_eps, d.qn, d.k, rows);
+                 const w: attn.Write = .{ .k = d.k, .v = d.v, .meta = d.meta, .tables = tables, .table_ld = @intCast(e.kv.plan.ld(kind)), .rows = @intCast(rows) };
+                 return attn.kvWrite(&e.launcher, pool, w, e.stream.handle);
+             },
+@@ -361,7 +448,20 @@ pub const Engine = struct {
+         // a round past the partials' rows times chunks runs as row parts, whole verify groups each, one after another
+         for (if (e.round.split) e.round.parts[0..e.round.subs] else (&whole)[0..1]) |p| {
+             const q = @as(u64, p.r0) * c.q_width * 2;
+-            const r: attn.Rows = .{ .q = d.qn + q, .meta = d.meta + @as(u64, p.r0) * 8, .tables = table, .table_ld = ld, .rows = p.r1 - p.r0, .window = window, .max_chunks = p.chunks[k], .part_o = d.part_o, .part_ml = d.part_ml };
++            const r: attn.Rows = .{
++                .q = d.qn + q,
++                .meta = d.meta + @as(u64, p.r0) * 8,
++                .tables = table,
++                .table_ld = ld,
++                .rows = p.r1 - p.r0,
++                .window = window,
++                .max_chunks = p.chunks[k],
++                .part_o = d.part_o,
++                .part_ml = d.part_ml,
++                .tree_mask = if (e.round.tree) d.tree_mask + @as(u64, p.r0) * 8 else 0,
++                .tree_base = if (e.round.tree) d.tree_base + @as(u64, p.r0) * 4 else 0,
++                .rope_pos = if (e.round.tree) d.rope_pos + @as(u64, p.r0) * 4 else 0,
++            };
+             if (p.g1 - p.g0 < p.r1 - p.r0) {
+                 try attn.verify(&e.launcher, pool, r, d.groups + @as(u64, p.g0) * 8, p.g1 - p.g0, p.supers[k], softmax_scale, s);
+             } else try attn.decode(&e.launcher, pool, r, softmax_scale, s);
+@@ -406,6 +506,7 @@ pub const Engine = struct {
+             .heads = @intCast(heads),
+             .groups = @intCast(e.round.groups),
+             .verify = e.round.verify,
++            .tree = e.round.tree,
+             .chunks = .{ @intCast(e.round.chunks[0]), @intCast(e.round.chunks[1]) },
+             .supers = .{ @intCast(e.round.supers[0]), @intCast(e.round.supers[1]) },
+             .taps = e.taps != null,
+@@ -440,20 +541,57 @@ pub const Engine = struct {
+             };
+             at += seg.tokens.len;
+         }
+-        if (prompt) {
++        const use_q8 = (!prompt and !(e.decode_bf16 and rows <= 32)) or (prompt and e.prefill_fp8);
++        if (!use_q8) {
+             try e.ops.rms(s, d.h, e.w.layers[0].input_norm, d.x, rows, hidden, cfg.rms_norm_eps);
+         } else {
+             try e.ops.rmsQ8(s, d.h, e.w.layers[0].input_norm, d.xq, d.xsc, rows, hidden, cfg.rms_norm_eps);
+         }
++        const do_prof = e.profile_layer and !prompt and !e.profiled_once and rows == 16;
++        var pt: [7]u64 = @splat(0);
++        if (do_prof) {
++            e.profiled_once = true;
++            try s.synchronize();
++        }
+         for (e.w.layers, 0..) |l, li| {
+-            try e.project(d.x, &.{ l.q, l.k, l.v, l.gate }, &.{ d.q, d.k, d.v, d.g }, hidden, rows, .bf16, prompt, !prompt);
++            const t0 = if (do_prof) std.Io.Clock.awake.now(e.io).toNanoseconds() else 0;
++            try e.project(d.x, &.{ l.q, l.k, l.v, l.gate }, &.{ d.q, d.k, d.v, d.g }, hidden, rows, .bf16, prompt, use_q8);
++            if (do_prof) {
++                try s.synchronize();
++                pt[0] += @intCast(std.Io.Clock.awake.now(e.io).toNanoseconds() - t0);
++            }
++            const t1 = if (do_prof) std.Io.Clock.awake.now(e.io).toNanoseconds() else 0;
+             const inv = if (l.sliding) e.w.inv else 0;
+-            try e.qkKv(li, inv, rows, if (use_wide) slot else null);
++            try e.qkKv(li, inv, rows, if (use_wide) slot else null, prompt);
++            if (do_prof) {
++                try s.synchronize();
++                pt[1] += @intCast(std.Io.Clock.awake.now(e.io).toNanoseconds() - t1);
++            }
++            const t2 = if (do_prof) std.Io.Clock.awake.now(e.io).toNanoseconds() else 0;
+             try e.attend(li, segments, rows, prompt, use_wide, slot);
++            if (do_prof) {
++                try s.synchronize();
++                pt[2] += @intCast(std.Io.Clock.awake.now(e.io).toNanoseconds() - t2);
++            }
++            const t3 = if (do_prof) std.Io.Clock.awake.now(e.io).toNanoseconds() else 0;
+             try e.projectAdd(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, prompt);
+-            try e.project(d.x, &.{ l.mlp_gate, l.mlp_up }, &.{ d.act, d.act }, hidden, rows, .swiglu, prompt, !prompt);
++            if (do_prof) {
++                try s.synchronize();
++                pt[3] += @intCast(std.Io.Clock.awake.now(e.io).toNanoseconds() - t3);
++            }
++            const t4 = if (do_prof) std.Io.Clock.awake.now(e.io).toNanoseconds() else 0;
++            try e.project(d.x, &.{ l.mlp_gate, l.mlp_up }, &.{ d.act, d.act }, hidden, rows, .swiglu, prompt, use_q8);
++            if (do_prof) {
++                try s.synchronize();
++                pt[4] += @intCast(std.Io.Clock.awake.now(e.io).toNanoseconds() - t4);
++            }
++            const t5 = if (do_prof) std.Io.Clock.awake.now(e.io).toNanoseconds() else 0;
+             const next = if (li + 1 < c.layers) e.w.layers[li + 1].input_norm else e.w.final_norm;
+             try e.projectAdd(d.act, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next, prompt);
++            if (do_prof) {
++                try s.synchronize();
++                pt[5] += @intCast(std.Io.Clock.awake.now(e.io).toNanoseconds() - t5);
++            }
+             if (e.taps) |t| if (std.mem.indexOfScalar(u32, t.layers, @intCast(li)) != null) {
+                 if (t.takePlan != null and (!prompt or segments.len <= 1)) {
+                     try t.takePlan.?(t.ctx, @intCast(li), d.h, d.pos, d.slot, rows, s);
+@@ -463,10 +601,42 @@ pub const Engine = struct {
+             };
+         }
+         if (heads == 0) return;
++        const t6 = if (do_prof) std.Io.Clock.awake.now(e.io).toNanoseconds() else 0;
+         const head_part = [_]hip.nvfp4_fp8.Part{e.w.head.partFp8(d.logits)};
+-        if (!prompt) {
++        if (!prompt or (e.prefill_fp8 and segments.len <= 1)) {
+             const off = rows - heads;
++            if (!prompt and !use_q8) {
++                try e.launcher.nvfp4_fp8.quantX(&e.driver, d.x + off * hidden * 2, hidden, heads, hidden, d.xq + off * hidden, d.xsc + off * 4, s.handle);
++            }
+             try e.launcher.nvfp4_fp8.goSoftcap(&e.driver, d.xq + off * hidden, d.xsc + off * 4, heads, hidden, &head_part, .bf16, cfg.final_logit_softcapping, s.handle);
++            if (do_prof) {
++                try s.synchronize();
++                pt[6] += @intCast(std.Io.Clock.awake.now(e.io).toNanoseconds() - t6);
++                std.log.info(
++                    "PROFILE M={d} (52L ms): qkvg={d:.2} qkKv={d:.2} attn={d:.2} o+n={d:.2} gu={d:.2} down+n={d:.2} head={d:.2} sum={d:.2}",
++                    .{
++                        rows,
++                        @as(f64, @floatFromInt(pt[0])) / 1e6,
++                        @as(f64, @floatFromInt(pt[1])) / 1e6,
++                        @as(f64, @floatFromInt(pt[2])) / 1e6,
++                        @as(f64, @floatFromInt(pt[3])) / 1e6,
++                        @as(f64, @floatFromInt(pt[4])) / 1e6,
++                        @as(f64, @floatFromInt(pt[5])) / 1e6,
++                        @as(f64, @floatFromInt(pt[6])) / 1e6,
++                        @as(f64, @floatFromInt(pt[0] + pt[1] + pt[2] + pt[3] + pt[4] + pt[5] + pt[6])) / 1e6,
++                    },
++                );
++            }
++            return;
++        }
++        if (e.prefill_fp8) {
++            var end: usize = 0;
++            for (segments, 0..) |seg, i| {
++                end += seg.tokens.len;
++                try check(&e.driver, e.driver.api.hipMemcpyDtoDAsync(@ptrFromInt(d.o + i * hidden * 2), @ptrFromInt(d.h + (end - 1) * hidden * 2), hidden * 2, s.handle));
++            }
++            try e.ops.rmsQ8(s, d.o, e.w.final_norm, d.xq, d.xsc, heads, hidden, cfg.rms_norm_eps);
++            try e.launcher.nvfp4_fp8.goSoftcap(&e.driver, d.xq, d.xsc, heads, hidden, &head_part, .bf16, cfg.final_logit_softcapping, s.handle);
+             return;
+         }
+         var hx = d.x + (rows - heads) * hidden * 2;
+@@ -512,7 +682,7 @@ pub const Engine = struct {
+         if (prompt and segments.len > 1 and heads != 0 and heads != segments.len) return error.Invalid;
+         const use_wide = prompt and segments.len == 1 and !e.fitsRing(segments[0]);
+         try e.uploadMeta(segments, rows, prompt, use_wide);
+-        const graph_ok = e.graphs_on and !hasSplice(segments) and (e.taps == null or e.taps.?.takePlan != null);
++        const graph_ok = e.graphs_on and !e.profile_layer and !hasSplice(segments) and (e.taps == null or e.taps.?.takePlan != null);
+         if (prompt) {
+             if (use_wide) {
+                 const seg = segments[0];
+@@ -556,7 +726,7 @@ pub fn cacheAsked(gib: ?f64) !?usize {
+     return @intFromFloat(g * (1 << 30));
+ }
+ 
+-const GraphKey = struct { rows: u16, heads: u16, groups: u16, verify: bool, chunks: [2]u16, supers: [2]u16, taps: bool, prompt: bool, slot: u16 };
++const GraphKey = struct { rows: u16, heads: u16, groups: u16, verify: bool, tree: bool = false, chunks: [2]u16, supers: [2]u16, taps: bool, prompt: bool, slot: u16 };
+ const Graphs = hip.graph_cache.Cache(GraphKey, void);
+ 
+ fn hasSplice(segments: []const Segment) bool {
+diff --git a/zig/src/families/muse_glimmer/hip/kv.zig b/zig/src/families/muse_glimmer/hip/kv.zig
+index 40af477da..91e60abe5 100644
+--- a/zig/src/families/muse_glimmer/hip/kv.zig
++++ b/zig/src/families/muse_glimmer/hip/kv.zig
+@@ -3,6 +3,7 @@ const std = @import("std");
+ const hip = @import("hip");
+ const c = @import("muse_glimmer_config");
+ const kv_pool = @import("core").kv_pool;
++const ops_mod = @import("ops.zig");
+ 
+ const attn = hip.mg_attention;
+ const DeviceBuffer = hip.DeviceBuffer;
+@@ -178,6 +179,36 @@ pub const Kv = struct {
+     /// The stream whose rows the wide ring holds up to `wide_at` (null: none).
+     wide_slot: ?usize = null,
+     wide_at: usize = 0,
++    /// Per-layer pool pointer tables on device for single-launch tree KV compaction.
++    compact_ptrs: DeviceBuffer = undefined,
++    compact_ready: bool = false,
++
++    const ring_layers = c.slidingLayers();
++    const full_layers = c.fullLayers();
++    // [ring_k: 39][ring_v: 39][full_k: 13][full_v: 13][full_ks: 13][full_vs: 13] u64
++    const compact_words = 2 * ring_layers + 4 * full_layers;
++
++    fn uploadCompactPtrs(kv: *Kv) !void {
++        var host: [compact_words]u64 = @splat(0);
++        var ri: usize = 0;
++        var fi: usize = 0;
++        for (0..c.layers) |li| {
++            const pl = kv.pool(li, false);
++            if (kindOf(li) == .ring) {
++                host[ri] = pl.k;
++                host[ring_layers + ri] = pl.v;
++                ri += 1;
++            } else {
++                const base = 2 * ring_layers;
++                host[base + fi] = pl.k;
++                host[base + full_layers + fi] = pl.v;
++                host[base + 2 * full_layers + fi] = pl.kscale;
++                host[base + 3 * full_layers + fi] = pl.vscale;
++                fi += 1;
++            }
++        }
++        try kv.compact_ptrs.upload(0, std.mem.sliceAsBytes(&host));
++    }
+ 
+     pub fn init(a: std.mem.Allocator, r: *const hip.Runtime, p: Plan) !Kv {
+         var kv: Kv = .{ .plan = p, .pools = undefined, .tables = undefined, .owned = try a.alloc(u32, p.tableWords()), .book = undefined, .leases = undefined };
+@@ -197,6 +228,10 @@ pub const Kv = struct {
+             b.* = try DeviceBuffer.alloc(r, @as(usize, p.count(kindOf(li))) * layerPageBytes(kindOf(li)));
+             made += 1;
+         }
++        kv.compact_ptrs = try DeviceBuffer.alloc(r, compact_words * @sizeOf(u64));
++        errdefer kv.compact_ptrs.free();
++        kv.compact_ready = true;
++        try kv.uploadCompactPtrs();
+         return kv;
+     }
+ 
+@@ -204,6 +239,7 @@ pub const Kv = struct {
+         for (kv.leases) |*l| kv.book.finish(l);
+         a.free(kv.leases);
+         kv.book.deinit();
++        if (kv.compact_ready) kv.compact_ptrs.free();
+         for (&kv.pools) |*b| b.free();
+         kv.tables.free();
+         a.free(kv.owned);
+@@ -299,6 +335,53 @@ pub const Kv = struct {
+         kv.book.deinit();
+         kv.book = book;
+         kv.plan = p;
++        if (kv.compact_ready) try kv.uploadCompactPtrs();
++    }
++
++    /// Compacts non-prefix accepted tree KV slots `p0 + path[i] -> p0 + i` across all sliding and global layers.
++    pub fn compact(kv: *Kv, o: *const ops_mod.Ops, stream: hip.Stream, slot: usize, p0: usize, path: []const u32) !void {
++        if (!kv.compact_ready or path.len == 0 or path.len > 16) return error.Invalid;
++        if (kv.wide_slot == slot) kv.wide_slot = null;
++        var moves: usize = 0;
++        var dst: [16]c_int = @splat(0);
++        var src: [16]c_int = @splat(0);
++        for (path, 0..) |r, i| {
++            if (r == i) continue;
++            dst[moves] = @intCast(p0 + i);
++            src[moves] = @intCast(p0 + r);
++            moves += 1;
++        }
++        if (moves == 0) return;
++        const base = kv.compact_ptrs.base();
++        const ring_args: ops_mod.KvCompactArgs = .{
++            .kpools = base,
++            .vpools = base + ring_layers * @sizeOf(u64),
++            .table = kv.slotRow(.ring, slot),
++            .wrap = @intCast(kv.plan.wrap),
++            .count = kv.plan.count(.ring),
++            .moves = @intCast(moves),
++            .dst = dst,
++            .src = src,
++        };
++        try o.kvCompactBf16(stream, ring_args, ring_layers);
++        const fbase = base + 2 * ring_layers * @sizeOf(u64);
++        const full_args: ops_mod.KvCompactArgs = .{
++            .kpools = fbase,
++            .vpools = fbase + full_layers * @sizeOf(u64),
++            .kscales = fbase + 2 * full_layers * @sizeOf(u64),
++            .vscales = fbase + 3 * full_layers * @sizeOf(u64),
++            .table = kv.slotRow(.full, slot),
++            .wrap = 0,
++            .count = kv.plan.count(.full),
++            .moves = @intCast(moves),
++            .dst = dst,
++            .src = src,
++        };
++        if (full_cache.is8Bit()) {
++            try o.kvCompactI8(stream, full_args, full_layers);
++        } else {
++            try o.kvCompactBf16(stream, full_args, full_layers);
++        }
+     }
+ 
+     fn allocFull(kv: *Kv, r: *const hip.Runtime, p: Plan) !void {
+diff --git a/zig/src/families/muse_glimmer/hip/lanes.zig b/zig/src/families/muse_glimmer/hip/lanes.zig
+index d673cc835..71c2b3a5f 100644
+--- a/zig/src/families/muse_glimmer/hip/lanes.zig
++++ b/zig/src/families/muse_glimmer/hip/lanes.zig
+@@ -22,9 +22,12 @@ pub const Lane = struct {
+     slot: usize,
+     stream: *lanes.Stream,
+     len: usize = 0,
++    tapped_end: usize = 0,
+     id: u32 = 0,
+     fill: ?glue.Fill = null,
+     pending: ?glue.Pending = null,
++    pending_tree: bool = false,
++    pending_parents: [64]i32 = @splat(-1),
+     first_handle: ?u64 = null,
+     first_row: ?[]u16 = null,
+     held: [0]u32 = .{},
+@@ -404,6 +407,26 @@ pub const Hip = struct {
+         if (rows > pending.rows) return error.Invalid;
+         lane.len += rows;
+         lane.pending = null;
++        lane.pending_tree = false;
++    }
++
++    /// Keeps an accepted chain prefix or non-prefix tree path, compacting KV slots when non-prefix.
++    pub fn keepPath(h: *Hip, lane: *Lane, path: []const u32) !void {
++        const pending = lane.pending orelse return error.NoPendingRows;
++        if (path.len == 0 or path.len > pending.rows or path[0] != 0) return error.Invalid;
++        var prefix = true;
++        for (path, 0..) |r, i| {
++            if (r >= pending.rows) return error.Invalid;
++            if (r != i) prefix = false;
++            if (i > 0) {
++                if (r <= path[i - 1]) return error.Invalid;
++                if (lane.pending_tree and lane.pending_parents[r] != @as(i32, @intCast(path[i - 1]))) return error.Invalid;
++            }
++        }
++        if (!prefix) try h.e.kv.compact(&h.e.ops, h.e.stream, lane.slot, lane.len, path);
++        lane.len += path.len;
++        lane.pending = null;
++        lane.pending_tree = false;
+     }
+ 
+     pub fn flush(_: *Hip) !void {}
+@@ -414,10 +437,10 @@ pub const Hip = struct {
+         if (!std.mem.eql(u32, layers, t.spec.layers[0..t.spec.n])) return error.TapsMismatch;
+     }
+ 
+-    /// Rows of `lane`'s tap ring: every position a forward wrote, its pending verify rows included.
++    /// Rows of `lane`'s tap ring: every position a forward wrote, including pending and non-prefix tree rows.
+     pub fn features(h: *Hip, lane: *Lane, layers: []const u32, start: u64, count: u32) !be.Features {
+         const t = h.taps orelse return error.NoTaps;
+-        const written = lane.len + if (lane.pending) |p| p.rows else 0;
++        const written = @max(lane.len + if (lane.pending) |p| p.rows else 0, lane.tapped_end);
+         return t.features(lane.slot, layers, start, count, written);
+     }
+ 
+@@ -428,6 +451,27 @@ pub const Hip = struct {
+         }
+     }
+ 
++    fn windowTokensMaybeTree(w: be.Window, len: usize, out: []u32) !usize {
++        if (w.parents == null) return glue.windowTokens(w, &.{}, len, out);
++        if (w.held > 0) return error.NoHeldDrafts;
++        const n = w.rows();
++        const ps = w.parents.?;
++        if (n == 0 or n > 64 or n > out.len or ps.len != n or ps[0] != -1 or w.positions.len != n) return error.WindowTooWide;
++        var depths: [64]usize = undefined;
++        depths[0] = 0;
++        if (w.positions[0] != len + 1) return error.PositionMismatch;
++        for (1..n) |r| {
++            const p = ps[r];
++            if (p < 0 or p >= @as(i32, @intCast(r))) return error.Invalid;
++            depths[r] = depths[@intCast(p)] + 1;
++            if (depths[r] >= 16) return error.Invalid;
++            if (w.positions[r] != len + 1 + depths[r]) return error.PositionMismatch;
++        }
++        out[0] = w.pending;
++        @memcpy(out[1..n], w.tokens);
++        return n;
++    }
++
+     pub fn verify(h: *Hip, windows: []const be.Window, out: []be.Verified) !void {
+         const most = eng.round_rows;
+         if (windows.len == 0 or windows.len > h.e.streams() or windows.len != out.len) return error.WindowTooWide;
+@@ -439,10 +483,10 @@ pub const Hip = struct {
+         for (windows, out, 0..) |w, result, i| {
+             const lane = try h.streams.get(w.stream);
+             try glue.settle(h, lane);
+-            const n = try glue.windowTokens(w, &.{}, lane.len, tokens[total..]);
++            const n = try windowTokensMaybeTree(w, lane.len, tokens[total..]);
+             if (n > most - total or result.sampled.len != n or result.drafts.len != n - 1 or lane.len + n > h.e.window) return error.WindowTooWide;
+             if (w.masks.len != 0 and w.masks.len != n * ((h.e.drawer.vocab + 31) / 32)) return error.Invalid;
+-            segments[i] = .{ .slot = lane.slot, .tokens = tokens[total..][0..n], .p0 = lane.len };
++            segments[i] = .{ .slot = lane.slot, .tokens = tokens[total..][0..n], .p0 = lane.len, .parents = w.parents };
+             glue.requests(w, reqs[total..]);
+             total += n;
+         }
+@@ -455,10 +499,19 @@ pub const Hip = struct {
+         }
+         var at: usize = 0;
+         for (windows, out) |w, *result| {
+-            @memcpy(result.sampled, drawn[at..][0..w.rows()]);
++            const n = w.rows();
++            const lane = try h.streams.get(w.stream);
++            @memcpy(result.sampled, drawn[at..][0..n]);
+             @memcpy(result.drafts, w.tokens);
+-            (try h.streams.get(w.stream)).pending = .{ .rows = w.rows() };
+-            at += w.rows();
++            lane.pending = .{ .rows = n };
++            lane.tapped_end = lane.len + n;
++            if (w.parents) |ps| {
++                lane.pending_tree = true;
++                @memcpy(lane.pending_parents[0..n], ps);
++            } else {
++                lane.pending_tree = false;
++            }
++            at += n;
+         }
+     }
+ };
+diff --git a/zig/src/families/muse_glimmer/hip/native.zig b/zig/src/families/muse_glimmer/hip/native.zig
+index 21ca72175..63893f033 100644
+--- a/zig/src/families/muse_glimmer/hip/native.zig
++++ b/zig/src/families/muse_glimmer/hip/native.zig
+@@ -138,10 +138,11 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
+     own.startup = startup;
+     var facts = h.facts();
+     if (d) |x| {
+-        mdraft.measure(e, dc.?.block, &own.costs) catch |err| return refuse(a, problem, "cannot time the verify windows: {s}", .{@errorName(err)});
++        const widest = @max(dc.?.block, x.tree_nodes + 1);
++        mdraft.measure(e, widest, &own.costs) catch |err| return refuse(a, problem, "cannot time the verify windows: {s}", .{@errorName(err)});
+         for (own.costs.window[0..own.costs.windows]) |w| x.setCost(w.width, w.ms);
+         mdraft.applyCosts(&facts, &own.costs);
+-        for (own.costs.window[0..own.costs.windows]) |w| std.log.info("muse_glimmer HIP verify window {d} rows {d:.2} ms", .{ w.width, w.ms });
++        for (own.costs.window[0..own.costs.windows]) |w| if (w.width <= 16 or w.width % 8 == 0 or w.width == widest) std.log.info("muse_glimmer HIP verify window {d} rows {d:.2} ms", .{ w.width, w.ms });
+         for (own.costs.shared[0..own.costs.shareds]) |w| std.log.info("muse_glimmer HIP shared round {d} rows {d:.2} ms", .{ w.width, w.ms });
+     }
+     const offered: ?api.Vision = if (own.tower != null) visionOf(&own.offer, o.vision.?) else null;
+diff --git a/zig/src/families/muse_glimmer/hip/ops.zig b/zig/src/families/muse_glimmer/hip/ops.zig
+index 99eb6f843..50ac18eaf 100644
+--- a/zig/src/families/muse_glimmer/hip/ops.zig
++++ b/zig/src/families/muse_glimmer/hip/ops.zig
+@@ -49,6 +49,7 @@ pub const QkKvArgs = extern struct {
+     wrap: c_int,
+     count: u32,
+     pad: c_int = 0,
++    rope_pos: u64 = 0,
+ };
+ 
+ /// tf_mg_qk_kv_i8_wht's launch argument (text.hip QkKvI8Args).
+@@ -70,6 +71,22 @@ pub const QkKvI8Args = extern struct {
+     wrap: c_int,
+     count: u32,
+     pad: c_int = 0,
++    rope_pos: u64 = 0,
++};
++
++/// tf_mg_kv_compact_bf16 / _i8 launch argument (text.hip KvCompactArgs).
++pub const KvCompactArgs = extern struct {
++    kpools: u64,
++    vpools: u64,
++    kscales: u64 = 0,
++    vscales: u64 = 0,
++    table: u64,
++    wrap: c_int,
++    count: u32,
++    moves: c_int,
++    pad: c_int = 0,
++    dst: [16]c_int = @splat(0),
++    src: [16]c_int = @splat(0),
+ };
+ 
+ /// tf_mg_nv4_tail_r*'s second argument (text.hip TailArgs).
+@@ -78,8 +95,9 @@ pub const TailArgs = extern struct { h: u64, pw: u64, nw: u64, x: u64, ticket: u
+ pub const tail_width: usize = 6656;
+ 
+ comptime {
+-    std.debug.assert(@sizeOf(QkKvArgs) == 96);
+-    std.debug.assert(@sizeOf(QkKvI8Args) == 112);
++    std.debug.assert(@sizeOf(QkKvArgs) == 104);
++    std.debug.assert(@sizeOf(QkKvI8Args) == 120);
++    std.debug.assert(@sizeOf(KvCompactArgs) == 184);
+     std.debug.assert(@sizeOf(TailArgs) == 48);
+ }
+ 
+@@ -95,6 +113,8 @@ pub const Ops = struct {
+     qk_kv_row_fn: Function,
+     qk_kv_i8_wht_fn: Function,
+     qk_kv_i8_wht_row_fn: Function,
++    kv_compact_bf16: Function,
++    kv_compact_i8: Function,
+     softcap_fn: Function,
+     /// tf_mg_nv4_tail_r16 and _r32: the NVFP4 projection with tf_mg_post_add_rms inside.
+     tail_fns: [2]Function,
+@@ -118,6 +138,8 @@ pub const Ops = struct {
+             .qk_kv_row_fn = try module.function("tf_mg_qk_kv_row"),
+             .qk_kv_i8_wht_fn = try module.function("tf_mg_qk_kv_i8_wht"),
+             .qk_kv_i8_wht_row_fn = try module.function("tf_mg_qk_kv_i8_wht_row"),
++            .kv_compact_bf16 = try module.function("tf_mg_kv_compact_bf16"),
++            .kv_compact_i8 = try module.function("tf_mg_kv_compact_i8"),
+             .softcap_fn = try module.function("tf_mg_softcap"),
+             .tail_fns = .{ try module.function("tf_mg_nv4_tail_r16"), try module.function("tf_mg_nv4_tail_r32") },
+             .gfx12 = std.mem.startsWith(u8, arch, "gfx12"),
+@@ -196,11 +218,21 @@ pub const Ops = struct {
+         a.m = @intCast(rows);
+         a.tiles = @intCast(part.n / 16);
+         a.mem[0].tiles = a.tiles;
+-        const r16 = rows <= 16;
++        const r16 = rows == 1;
+         const grid: u32 = @intCast(if (r16) (part.n / 16 + 3) / 4 else (part.n / 16 + 7) / 8);
+         try go(o.tail_fns[if (r16) 0 else 1], s, .{ .x = grid }, if (r16) 128 else threads, .{ a, t });
+     }
+ 
++    pub fn kvCompactBf16(o: *const Ops, s: Stream, a: KvCompactArgs, layers: usize) !void {
++        if (a.moves <= 0 or a.moves > 16 or layers == 0) return error.Invalid;
++        try go(o.kv_compact_bf16, s, .{ .x = @intCast(layers), .y = kv_heads }, head_dim, .{a});
++    }
++
++    pub fn kvCompactI8(o: *const Ops, s: Stream, a: KvCompactArgs, layers: usize) !void {
++        if (a.moves <= 0 or a.moves > 16 or layers == 0) return error.Invalid;
++        try go(o.kv_compact_i8, s, .{ .x = @intCast(layers), .y = kv_heads }, head_dim, .{a});
++    }
++
+     pub fn softcap(o: *const Ops, s: Stream, x: u64, n: usize, cap: f32) !void {
+         try go(o.softcap_fn, s, .{ .x = try count(n) }, threads, .{ x, @as(i64, @intCast(n)), cap });
+     }
+diff --git a/zig/src/families/muse_glimmer/hip/plan.zig b/zig/src/families/muse_glimmer/hip/plan.zig
+index 1c10936dd..e88739896 100644
+--- a/zig/src/families/muse_glimmer/hip/plan.zig
++++ b/zig/src/families/muse_glimmer/hip/plan.zig
+@@ -32,6 +32,10 @@ pub const Scratch = struct {
+     slot: u64,
+     meta: u64,
+     groups: u64,
++    rope_pos: u64,
++    tree_base: u64,
++    tree_mask: u64,
++    ticket: u64,
+ 
+     pub fn bytes(chunk: usize, window: usize) usize {
+         return plan(chunk, window, null) catch unreachable;
+@@ -68,8 +72,8 @@ pub const Scratch = struct {
+             Take.f(&at, r * c.kv_width * 2),
+             Take.f(&at, r * c.kv_width * 2),
+             Take.f(&at, r * c.intermediate * 2),
+-            Take.f(&at, round_rows * c.intermediate),
+-            Take.f(&at, round_rows * @sizeOf(f32)),
++            Take.f(&at, r * c.intermediate),
++            Take.f(&at, r * @sizeOf(f32)),
+             Take.f(&at, attn.partOBytes(units(window), 1)),
+             Take.f(&at, attn.partMlBytes(units(window), 1)),
+             Take.f(&at, round_rows * c.vocab * 2),
+@@ -78,6 +82,10 @@ pub const Scratch = struct {
+             Take.f(&at, r * 4),
+             Take.f(&at, r * @sizeOf(attn.RowMeta)),
+             Take.f(&at, round_rows * @sizeOf(attn.Group)),
++            Take.f(&at, round_rows * 4),
++            Take.f(&at, round_rows * 4),
++            Take.f(&at, round_rows * 8),
++            Take.f(&at, 16),
+         };
+         if (out) |s| {
+             const b = s.buffer.base();
+@@ -101,6 +109,10 @@ pub const Scratch = struct {
+             s.slot = b + offs[17];
+             s.meta = b + offs[18];
+             s.groups = b + offs[19];
++            s.rope_pos = b + offs[20];
++            s.tree_base = b + offs[21];
++            s.tree_mask = b + offs[22];
++            s.ticket = b + offs[23];
+         }
+         return at;
+     }
+@@ -110,6 +122,7 @@ pub const Scratch = struct {
+ pub const Round = struct {
+     groups: u32 = 0,
+     verify: bool = false,
++    tree: bool = false,
+     chunks: [2]u32 = .{ 1, 1 },
+     supers: [2]u32 = .{ 2, 2 },
+     /// Past the partials: the rows run as `parts[0..subs]` (not graphed); each part's groups' first rows are its own.
+@@ -135,6 +148,17 @@ pub fn plans(meta: []const attn.RowMeta) struct { [2]u32, [2]u32 } {
+     return .{ chunks, supers };
+ }
+ 
++/// The chunk strides and verify blocks of tree `meta` with lower `rope` and `base` positions.
++pub fn plansTree(meta: []const attn.RowMeta, rope: []const i32, base: []const i32) struct { [2]u32, [2]u32 } {
++    var chunks: [2]u32 = undefined;
++    var supers: [2]u32 = undefined;
++    inline for (.{ kv.Kind.ring, kv.Kind.full }, 0..) |kind, i| {
++        chunks[i] = attn.maxChunksTree(meta, rope, kv.windowOf(kind));
++        supers[i] = attn.verifySupersTree(meta, base, kv.windowOf(kind));
++    }
++    return .{ chunks, supers };
++}
++
+ /// Whole groups into parts whose rows times chunk stride fit `units`; each group's first row made its part's own.
+ pub fn splitRound(meta: []const attn.RowMeta, groups: []attn.Group, units: usize, out: []Part) !usize {
+     var n: usize = 0;
+@@ -249,23 +273,54 @@ test "muse_glimmer hip plan: a stream's fixed bytes are its ring, not its window
+     try std.testing.expectEqual(@as(usize, 15), fitStreams(sixteen + minPages(4096) * kv.fullPageBytes() - 1, 1 << 20, 16, 4096, 0));
+ }
+ 
+-/// Host bytes of a forward's metadata: ids, positions, slots [chunk] i32, row metas [chunk], groups [round_rows].
++/// Host bytes of a forward's metadata: ids, pos, slot [chunk] i32, row metas [chunk], groups + tree metadata [round_rows].
+ pub fn metaBytes(chunk: usize) usize {
+-    return chunk * 20 + round_rows * @sizeOf(attn.Group);
++    return chunk * 20 + round_rows * (@sizeOf(attn.Group) + 16);
+ }
+ 
+-pub const Meta = struct { ids: []i32, pos: []i32, slot: []i32, rows: []attn.RowMeta, groups: []attn.Group };
++pub const Meta = struct {
++    ids: []i32,
++    pos: []i32,
++    slot: []i32,
++    rows: []attn.RowMeta,
++    groups: []attn.Group,
++    rope_pos: []i32,
++    tree_base: []i32,
++    tree_mask: []u64,
++};
+ 
+ pub fn metaViews(host: []u8, chunk: usize) Meta {
++    const g_off = chunk * 20;
++    const rp_off = g_off + round_rows * 8;
++    const tb_off = rp_off + round_rows * 4;
++    const tm_off = tb_off + round_rows * 4;
+     return .{
+         .ids = @alignCast(std.mem.bytesAsSlice(i32, host[0 .. chunk * 4])),
+         .pos = @alignCast(std.mem.bytesAsSlice(i32, host[chunk * 4 ..][0 .. chunk * 4])),
+         .slot = @alignCast(std.mem.bytesAsSlice(i32, host[chunk * 8 ..][0 .. chunk * 4])),
+         .rows = @alignCast(std.mem.bytesAsSlice(attn.RowMeta, host[chunk * 12 ..][0 .. chunk * 8])),
+-        .groups = @alignCast(std.mem.bytesAsSlice(attn.Group, host[chunk * 20 ..][0 .. round_rows * 8])),
++        .groups = @alignCast(std.mem.bytesAsSlice(attn.Group, host[g_off..][0 .. round_rows * 8])),
++        .rope_pos = @alignCast(std.mem.bytesAsSlice(i32, host[rp_off..][0 .. round_rows * 4])),
++        .tree_base = @alignCast(std.mem.bytesAsSlice(i32, host[tb_off..][0 .. round_rows * 4])),
++        .tree_mask = @alignCast(std.mem.bytesAsSlice(u64, host[tm_off..][0 .. round_rows * 8])),
+     };
+ }
+ 
++/// The prompt GEMM's FP8 launch over the projections' records + column folds.
++pub fn gemmArgsFp8(xq: u64, xsc: u64, parts: []const hip.nvfp4_fp8.Part, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi) !pre.Args {
++    if (epi == .f32 or parts.len == 0 or parts.len > 4) return error.Invalid;
++    if (epi == .swiglu and parts.len != 2) return error.Invalid;
++    const ki: c_int = @intCast(k);
++    var a: pre.Args = .{ .x = xq, .xsc = xsc, .seg = undefined, .ldx = ki, .m = @intCast(rows), .n = 0, .k = ki, .nseg = @intCast(parts.len), .rec = 1 };
++    for (&a.seg) |*g| g.* = .{ .w = 0, .c = 0, .y = 0, .s2 = 0, .ldy = 0, .n0 = 0, .n = 0 };
++    for (parts, 0..) |p, i| {
++        const n: c_int = @intCast(p.n);
++        a.seg[i] = .{ .w = p.pack, .c = p.cfold, .y = p.out, .s2 = p.global, .ldy = @intCast(p.ldo), .n0 = if (epi == .swiglu) 0 else a.n, .n = n };
++        a.n += n;
++    }
++    return a;
++}
++
+ /// The prompt GEMM's launch over the projections' records: contiguous segments, or SwiGLU's gate and up pair.
+ pub fn gemmArgs(x: u64, parts: []const hip.nvfp4_wmma.Part, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi) !pre.Args {
+     if (epi == .f32 or parts.len == 0 or parts.len > 4) return error.Invalid;
+diff --git a/zig/src/families/muse_glimmer/hip/weights.zig b/zig/src/families/muse_glimmer/hip/weights.zig
+index e1e27a937..1e44097ee 100644
+--- a/zig/src/families/muse_glimmer/hip/weights.zig
++++ b/zig/src/families/muse_glimmer/hip/weights.zig
+@@ -85,9 +85,34 @@ const Loader = struct {
+     kernels: *const wmma.Kernels,
+     fp8: *const hip.nvfp4_fp8.Kernels,
+     stream: hip.Stream,
++    slab: hip.DeviceBuffer,
++    cursor: *usize,
++    tmp_codes: hip.DeviceBuffer,
++    tmp_scales: hip.DeviceBuffer,
++    stage: hip.HostBuffer,
+ 
+     const Stored = struct { codes: []const u8, scales: []const u8, global: f32 };
+ 
++    fn uploadPinned(x: Loader, dst: hip.DeviceBuffer, offset: usize, bytes: []const u8) !void {
++        var at: usize = 0;
++        while (at < bytes.len) {
++            const n = @min(x.stage.bytes.len, bytes.len - at);
++            @memcpy(x.stage.bytes[0..n], bytes[at..][0..n]);
++            try hip.runtime.check(x.r.api.hipMemcpyHtoD(@ptrFromInt(dst.base() + offset + at), x.stage.bytes.ptr, n));
++            at += n;
++        }
++    }
++
++    fn alignUp(n: usize) usize {
++        return std.mem.alignForward(usize, n, 256);
++    }
++
++    fn take(x: Loader, len: usize) usize {
++        const off = alignUp(x.cursor.*);
++        x.cursor.* = off + len;
++        return off;
++    }
++
+     fn stored(x: Loader, name: []const u8, n: usize, k: usize) !Stored {
+         var buf: [192]u8 = undefined;
+         const codes = try x.ck.expect(try std.fmt.bufPrint(&buf, "{s}.weight", .{name}), .u8, &.{ n, k / 2 });
+@@ -97,27 +122,29 @@ const Loader = struct {
+         return .{ .codes = codes.bytes, .scales = scales.bytes, .global = global };
+     }
+ 
+-    /// The projection repacked into records on the device; the stored copy lives only while one projection packs.
++    /// The projection repacked into records inside the single weight slab; reuses scratch upload buffers.
+     fn proj(x: Loader, name: []const u8, n: usize, k: usize) !Proj {
+         if (!wmma.fits(n, k)) return error.UnexpectedMuseGlimmerShape;
+         const t = try x.stored(name, n, k);
+-        var codes = try hip.DeviceBuffer.fromHost(x.r, t.codes);
+-        defer codes.free();
+-        var scales = try hip.DeviceBuffer.fromHost(x.r, t.scales);
+-        defer scales.free();
+-        var pack = try hip.DeviceBuffer.alloc(x.r, wmma.packBytes(n, k));
+-        errdefer pack.free();
+-        try x.kernels.pack(x.r, codes.base(), scales.base(), pack.base(), n, k, x.stream.handle);
+-        var cf = try hip.DeviceBuffer.alloc(x.r, n * @sizeOf(f32));
+-        errdefer cf.free();
+-        try x.fp8.colFold(x.r, pack.base(), n, k, cf.base(), x.stream.handle);
++        try x.uploadPinned(x.tmp_codes, 0, t.codes);
++        try x.uploadPinned(x.tmp_scales, 0, t.scales);
++        const pack_off = x.take(wmma.packBytes(n, k));
++        const cf_off = x.take(n * @sizeOf(f32));
++        const pack_ptr = x.slab.base() + pack_off;
++        const cf_ptr = x.slab.base() + cf_off;
++        try x.kernels.pack(x.r, x.tmp_codes.base(), x.tmp_scales.base(), pack_ptr, n, k, x.stream.handle);
++        try x.fp8.colFold(x.r, pack_ptr, n, k, cf_ptr, x.stream.handle);
+         try x.stream.synchronize();
+-        return .{ .pack = try x.w.keep(pack), .cfold = try x.w.keep(cf), .global = t.global, .n = n, .k = k };
++        return .{ .pack = pack_ptr, .cfold = cf_ptr, .global = t.global, .n = n, .k = k };
+     }
+ 
+     fn table(x: Loader, name: []const u8, n: usize, k: usize) !ops.Table {
+         const t = try x.stored(name, n, k);
+-        return .{ .codes = try x.w.upload(x.r, t.codes), .scales = try x.w.upload(x.r, t.scales), .global = t.global, .k = k };
++        const c_off = x.take(t.codes.len);
++        const s_off = x.take(t.scales.len);
++        try x.uploadPinned(x.slab, c_off, t.codes);
++        try x.uploadPinned(x.slab, s_off, t.scales);
++        return .{ .codes = x.slab.base() + c_off, .scales = x.slab.base() + s_off, .global = t.global, .k = k };
+     }
+ 
+     fn norm(x: Loader, name: []const u8, add_one: bool, mult: f32) !u64 {
+@@ -127,7 +154,49 @@ const Loader = struct {
+             const v = bfr.value(std.mem.readInt(u16, t.bytes[2 * i ..][0..2], .little));
+             o.* = (if (add_one) 1.0 + v else v) * mult;
+         }
+-        return x.w.upload(x.r, std.mem.sliceAsBytes(&out));
++        const raw = std.mem.sliceAsBytes(&out);
++        const off = x.take(raw.len);
++        try x.slab.upload(off, raw);
++        return x.slab.base() + off;
++    }
++
++    fn totalSlabBytes() usize {
++        var at: usize = 0;
++        const add = struct {
++            fn f(cur: *usize, len: usize) void {
++                cur.* = std.mem.alignForward(usize, cur.*, 256) + len;
++            }
++        }.f;
++        // embed codes + scales
++        add(&at, c.vocab * (c.hidden / 2));
++        add(&at, c.vocab * (c.hidden / 16));
++        // lm_head pack + cfold
++        add(&at, wmma.packBytes(c.vocab, c.hidden));
++        add(&at, c.vocab * @sizeOf(f32));
++        // final_norm + inv
++        add(&at, c.hidden * @sizeOf(f32));
++        add(&at, (ops.head_dim / 2) * @sizeOf(f32));
++        // 52 layers
++        for (0..c.layers) |_| {
++            for (0..4) |_| add(&at, c.hidden * @sizeOf(f32));
++            add(&at, wmma.packBytes(c.q_width, c.hidden));
++            add(&at, c.q_width * @sizeOf(f32));
++            add(&at, wmma.packBytes(c.kv_width, c.hidden));
++            add(&at, c.kv_width * @sizeOf(f32));
++            add(&at, wmma.packBytes(c.kv_width, c.hidden));
++            add(&at, c.kv_width * @sizeOf(f32));
++            add(&at, wmma.packBytes(c.q_width, c.hidden));
++            add(&at, c.q_width * @sizeOf(f32));
++            add(&at, wmma.packBytes(c.hidden, c.q_width));
++            add(&at, c.hidden * @sizeOf(f32));
++            add(&at, wmma.packBytes(c.intermediate, c.hidden));
++            add(&at, c.intermediate * @sizeOf(f32));
++            add(&at, wmma.packBytes(c.intermediate, c.hidden));
++            add(&at, c.intermediate * @sizeOf(f32));
++            add(&at, wmma.packBytes(c.hidden, c.intermediate));
++            add(&at, c.hidden * @sizeOf(f32));
++        }
++        return std.mem.alignForward(usize, at, 256);
+     }
+ };
+ 
+@@ -139,7 +208,19 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, r: *const hip.Runtime, dir: []co
+     errdefer w.deinit();
+     var ck = try core.checkpoint.Checkpoint.openModel(gpa, io, dir);
+     defer ck.close();
+-    const x: Loader = .{ .w = &w, .r = r, .ck = &ck, .kernels = kernels, .fp8 = fp8, .stream = stream };
++    const slab_bytes = Loader.totalSlabBytes();
++    var slab = try hip.DeviceBuffer.alloc(r, slab_bytes);
++    errdefer slab.free();
++    const max_codes = @max(c.vocab * (c.hidden / 2), c.intermediate * (c.hidden / 2));
++    const max_scales = @max(c.vocab * (c.hidden / 16), c.intermediate * (c.hidden / 16));
++    var tmp_codes = try hip.DeviceBuffer.alloc(r, max_codes);
++    defer tmp_codes.free();
++    var tmp_scales = try hip.DeviceBuffer.alloc(r, max_scales);
++    defer tmp_scales.free();
++    var stage = try hip.HostBuffer.alloc(r, 64 << 20);
++    defer stage.free();
++    var cursor: usize = 0;
++    const x: Loader = .{ .w = &w, .r = r, .ck = &ck, .kernels = kernels, .fp8 = fp8, .stream = stream, .slab = slab, .cursor = &cursor, .tmp_codes = tmp_codes, .tmp_scales = tmp_scales, .stage = stage };
+     const pre = if (cfg.text_prefix) "model.language_model." else "model.";
+     var b1: [192]u8 = undefined;
+     var b2: [192]u8 = undefined;
+@@ -147,7 +228,9 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, r: *const hip.Runtime, dir: []co
+     w.head = try x.proj("lm_head", c.vocab, c.hidden);
+     w.final_norm = try x.norm(try std.fmt.bufPrint(&b1, "{s}norm.weight", .{pre}), false, cfg.output_multiplier);
+     const inv = inverseFrequencies(cfg.rope_theta);
+-    w.inv = try w.upload(r, std.mem.sliceAsBytes(&inv));
++    const inv_off = x.take(std.mem.sliceAsBytes(&inv).len);
++    try slab.upload(inv_off, std.mem.sliceAsBytes(&inv));
++    w.inv = slab.base() + inv_off;
+     w.layers = try gpa.alloc(Layer, c.layers);
+     for (w.layers, 0..) |*l, i| {
+         const lp = try std.fmt.bufPrint(&b1, "{s}layers.{d}.", .{ pre, i });
+@@ -171,8 +254,10 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, r: *const hip.Runtime, dir: []co
+             .mlp_up = try x.proj(try n(&b2, lp, "mlp.up_proj"), c.intermediate, c.hidden),
+             .mlp_down = try x.proj(try n(&b2, lp, "mlp.down_proj"), c.hidden, c.intermediate),
+         };
+-        ck.release();
++        if ((i + 1) % 10 == 0) ck.release();
+     }
++    ck.release();
++    _ = try w.keep(slab);
+     return w;
+ }
+ 
+diff --git a/zig/src/hip/launches/mg_attention.zig b/zig/src/hip/launches/mg_attention.zig
+index 1e8e79567..d0060ccd0 100644
+--- a/zig/src/hip/launches/mg_attention.zig
++++ b/zig/src/hip/launches/mg_attention.zig
+@@ -86,6 +86,9 @@ pub const DecodeArgs = extern struct {
+     max_chunks: c_int,
+     scale_log2: f32,
+     pad: c_int = 0,
++    tree_mask: u64 = 0,
++    tree_base: u64 = 0,
++    rope_pos: u64 = 0,
+ };
+ 
+ /// attention_abi.hpp's MergeArgs: each row's chunks in order, then out = o / l (x sigmoid(gate)).
+@@ -99,6 +102,7 @@ pub const MergeArgs = extern struct {
+     o_ld: c_int,
+     window: c_int,
+     max_chunks: c_int,
++    rope_pos: u64 = 0,
+ };
+ 
+ /// attention_abi.hpp's KvWriteArgs: row r's K and V at meta[r].pos into its sequence's pages (kAt, vAt).
+@@ -121,8 +125,8 @@ pub const KvWriteArgs = extern struct {
+ 
+ comptime {
+     std.debug.assert(@sizeOf(PrefillArgs) == 112);
+-    std.debug.assert(@sizeOf(DecodeArgs) == 112);
+-    std.debug.assert(@sizeOf(MergeArgs) == 56);
++    std.debug.assert(@sizeOf(DecodeArgs) == 136);
++    std.debug.assert(@sizeOf(MergeArgs) == 64);
+     std.debug.assert(@sizeOf(KvWriteArgs) == 88);
+     std.debug.assert(@sizeOf(RowMeta) == 8 and @sizeOf(Group) == 8);
+     std.debug.assert(@offsetOf(PrefillArgs, "q_ld") == 64 and @offsetOf(PrefillArgs, "scale_log2") == 96 and @offsetOf(PrefillArgs, "p0_dev") == 104);
+@@ -239,6 +243,28 @@ pub fn maxChunks(meta: []const RowMeta, window: u32) u32 {
+     return most;
+ }
+ 
++/// Chunk stride when tree rows carry distinct `kv_pos = meta[r].pos` and lower `rope_pos[r]` (or `tree_base[r]`).
++pub fn maxChunksTree(meta: []const RowMeta, rope: []const i32, window: u32) u32 {
++    var most: u32 = 0;
++    for (meta, rope) |m, rp| {
++        const p: u32 = @intCast(m.pos);
++        const c = chunkKeys(p, window);
++        most = @max(most, p / c - rowLo(@intCast(rp), window) / c + 1);
++    }
++    return most;
++}
++
++/// Verify's grid x when tree rows use `tree_base[r]` for `glo`.
++pub fn verifySupersTree(meta: []const RowMeta, base: []const i32, window: u32) u32 {
++    const sk = superKeys(window);
++    var most: u32 = 0;
++    for (meta, base) |m, b| {
++        const p: u32 = @intCast(m.pos);
++        most = @max(most, p / sk - rowLo(@intCast(b), window) / sk + 1);
++    }
++    return most + 1;
++}
++
+ /// part_o's bytes: [rows][32][max_chunks][128] f32.
+ pub fn partOBytes(rows: usize, max_chunks: usize) usize {
+     return rows * heads * max_chunks * d * 4;
+@@ -390,6 +416,9 @@ pub const Rows = struct {
+     max_chunks: u32,
+     part_o: u64,
+     part_ml: u64,
++    tree_mask: u64 = 0,
++    tree_base: u64 = 0,
++    rope_pos: u64 = 0,
+ };
+ 
+ fn decodeOk(pool: Pool, r: Rows, span: u32) bool {
+@@ -418,6 +447,9 @@ fn decodeArgs(pool: Pool, r: Rows, groups: u64, scale: f32) DecodeArgs {
+         .window = @intCast(r.window),
+         .max_chunks = @intCast(r.max_chunks),
+         .scale_log2 = scaleLog2(scale),
++        .tree_mask = r.tree_mask,
++        .tree_base = r.tree_base,
++        .rope_pos = r.rope_pos,
+     };
+ }
+ 
+@@ -498,6 +530,7 @@ fn mergeWithBlock(l: *const Launcher, f: Function, blk: u32, r: Rows, m: Merge,
+         .o_ld = @intCast(m.o_ld),
+         .window = @intCast(r.window),
+         .max_chunks = @intCast(r.max_chunks),
++        .rope_pos = r.rope_pos,
+     });
+     try l.go(f, dim(heads, r.rows, 1), dim(blk, 1, 1), 0, s, &a);
+ }
+diff --git a/zig/src/hip/launches/mg_prefill.zig b/zig/src/hip/launches/mg_prefill.zig
+index b01745185..b73355a1d 100644
+--- a/zig/src/hip/launches/mg_prefill.zig
++++ b/zig/src/hip/launches/mg_prefill.zig
+@@ -77,7 +77,10 @@ pub fn exactMode(pair: bool, m: c_int) Mode {
+ 
+ /// The symbol a mode launches, which `Kernels.load` resolves it from.
+ pub fn symbol(mode: Mode) [:0]const u8 {
+-    if (mode.fp8) return if (mode.pair) "tf_mg_pre_swiglu_fp8" else "tf_mg_pre_gemm_fp8";
++    if (mode.fp8) {
++        if (mode.tall) return if (mode.pair) "tf_mg_pre_swiglu_fp8_tall" else "tf_mg_pre_gemm_fp8_tall";
++        return if (mode.pair) "tf_mg_pre_swiglu_fp8" else "tf_mg_pre_gemm_fp8";
++    }
+     if (mode.tall) return if (mode.pair) "tf_mg_pre_swiglu_bf16_tall" else "tf_mg_pre_gemm_bf16_tall";
+     return if (mode.pair) "tf_mg_pre_swiglu_bf16" else "tf_mg_pre_gemm_bf16";
+ }
+@@ -103,7 +106,6 @@ pub const Refusal = error{
+ 
+ /// Every rule of the kernel's shapes, before a launch.
+ pub fn validate(a: Args, mode: Mode) Refusal!void {
+-    if (mode.fp8 and mode.tall) return error.Fp8Tall;
+     if (a.m < 1) return error.RowsBelowOne;
+     if (a.n < block_n or @rem(a.n, block_n) != 0) return error.ColumnsNotTiles;
+     if (a.k < k_step or @rem(a.k, k_step) != 0) return error.KNotSteps;
+@@ -146,6 +148,8 @@ pub const Kernels = struct {
+     swiglu_tall: Function,
+     gemm_fp8: Function,
+     swiglu_fp8: Function,
++    gemm_fp8_tall: Function,
++    swiglu_fp8_tall: Function,
+     quant_rows: Function,
+     /// Built for a gfx12 chip; elsewhere every symbol has an empty body and each launch is refused.
+     gfx12: bool,
+@@ -160,6 +164,8 @@ pub const Kernels = struct {
+             .swiglu_tall = try mod.function(symbol(.{ .pair = true, .tall = true })),
+             .gemm_fp8 = try mod.function(symbol(.{ .fp8 = true })),
+             .swiglu_fp8 = try mod.function(symbol(.{ .pair = true, .fp8 = true })),
++            .gemm_fp8_tall = try mod.function(symbol(.{ .fp8 = true, .tall = true })),
++            .swiglu_fp8_tall = try mod.function(symbol(.{ .pair = true, .fp8 = true, .tall = true })),
+             .quant_rows = try mod.function("tf_mg_pre_quant_rows"),
+             .gfx12 = chip.matrix == .wmma12,
+         };
+@@ -167,7 +173,10 @@ pub const Kernels = struct {
+ 
+     /// The function `symbol(mode)` loaded as.
+     pub fn function(k: *const Kernels, mode: Mode) Function {
+-        if (mode.fp8) return if (mode.pair) k.swiglu_fp8 else k.gemm_fp8;
++        if (mode.fp8) {
++            if (mode.tall) return if (mode.pair) k.swiglu_fp8_tall else k.gemm_fp8_tall;
++            return if (mode.pair) k.swiglu_fp8 else k.gemm_fp8;
++        }
+         if (mode.tall) return if (mode.pair) k.swiglu_tall else k.gemm_tall;
+         return if (mode.pair) k.swiglu_bf16 else k.gemm_bf16;
+     }
+@@ -186,12 +195,14 @@ pub const Kernels = struct {
+ 
+     /// Opt-in, lossy: `gemm` on `quantRows`' e4m3 rows (`x`, `xsc`, ldx = k) and e4m3-folded weights (`Seg.c`).
+     pub fn gemmFp8(k: *const Kernels, r: *const runtime.Runtime, a: Args, s: abi.Stream) (Refusal || Error)!void {
+-        return k.with(r, k.gemm_fp8, a, .{ .fp8 = true }, s);
++        const mode: Mode = .{ .fp8 = true, .tall = a.m >= 2048 and @rem(a.m, tall_m) == 0 };
++        return k.with(r, k.function(mode), a, mode, s);
+     }
+ 
+     /// Opt-in, lossy: `swiglu` on the FP8 arm's operands.
+     pub fn swigluFp8(k: *const Kernels, r: *const runtime.Runtime, a: Args, s: abi.Stream) (Refusal || Error)!void {
+-        return k.with(r, k.swiglu_fp8, a, .{ .pair = true, .fp8 = true }, s);
++        const mode: Mode = .{ .pair = true, .fp8 = true, .tall = a.m >= 2048 and @rem(a.m, tall_m) == 0 };
++        return k.with(r, k.function(mode), a, mode, s);
+     }
+ 
+     /// Opt-in, lossy: rows of bf16 `x` (m, ldx) to e4m3 `q` (m, kdim) and fp32 `sc` (m), sc = amax / 448.
+diff --git a/zig/src/hip/launches/nvfp4_fp8.zig b/zig/src/hip/launches/nvfp4_fp8.zig
+index 86fc4bc03..83f52ec75 100644
+--- a/zig/src/hip/launches/nvfp4_fp8.zig
++++ b/zig/src/hip/launches/nvfp4_fp8.zig
+@@ -55,9 +55,23 @@ pub const Part = struct {
+     ldo: usize,
+ };
+ 
+-pub const Kind = enum { f16, f16_pair, f32, f32_pair, f64, f64_pair, f96, f96_pair, f128, f128_pair, f256, f256_pair };
++pub const Kind = enum { f16, f16_w4, f16_w2, f16_pair, f32, f32_w4, f32_w2, f32_pair, f48_w4, f48_pair, f64, f64_pair, f96, f96_pair, f128, f128_pair, f256, f256_pair };
+ 
+-/// Picks pipelined 128-K A-in-LDS for M<=32 and 65..96, and 128-K/sync BN=64 DTVB for 33..64, 97..128, and >128.
++fn smallWaves() u32 {
++    if (std.c.getenv("TF_MG_NV4_W")) |v| {
++        if (v[0] == '8') return 8;
++        if (v[0] == '2') return 2;
++        if (v[0] == '4') return 4;
++    }
++    return 4;
++}
++
++fn useF48() bool {
++    if (std.c.getenv("TF_MG_NV4_F48")) |v| return v[0] != '0';
++    return true;
++}
++
++/// Picks pipelined 128-K A-in-LDS for M<=48 and 65..96, and 128-K/sync BN=64 DTVB for 49..64, 97..128, and >128.
+ pub fn choose(m: usize, epi: Epi) Kind {
+     const pair = epi == .swiglu;
+     if (m <= 16) return if (pair) .f16_pair else .f16;
+@@ -68,6 +82,27 @@ pub fn choose(m: usize, epi: Epi) Kind {
+     return if (pair) .f256_pair else .f256;
+ }
+ 
++fn chooseLaunch(m: usize, epi: Epi, tiles: u32) Kind {
++    const pair = epi == .swiglu;
++    const sw = smallWaves();
++    if (m <= 16) {
++        if (pair) return .f16_pair;
++        if (sw == 2 and tiles <= 1024) return .f16_w2;
++        if (sw == 4 and tiles <= 1024) return .f16_w4;
++        return .f16;
++    }
++    if (m <= 32) {
++        if (pair) return .f32_pair;
++        if (sw == 2 and tiles <= 1024) return .f32_w2;
++        if (sw == 4 and tiles <= 1024) return .f32_w4;
++        return .f32;
++    }
++    if (m <= 48 and useF48()) {
++        return if (pair) .f48_pair else .f48_w4;
++    }
++    return choose(m, epi);
++}
++
+ pub const Kernels = struct {
+     fns: std.EnumArray(Kind, Function),
+     col_fold_fn: Function,
+@@ -80,9 +115,15 @@ pub const Kernels = struct {
+         return .{
+             .fns = .init(.{
+                 .f16 = try mod.function("tf_nv4_f16"),
++                .f16_w4 = try mod.function("tf_nv4_f16_w4"),
++                .f16_w2 = try mod.function("tf_nv4_f16_w2"),
+                 .f16_pair = try mod.function("tf_nv4_f16_pair"),
+                 .f32 = try mod.function("tf_nv4_f32"),
++                .f32_w4 = try mod.function("tf_nv4_f32_w4"),
++                .f32_w2 = try mod.function("tf_nv4_f32_w2"),
+                 .f32_pair = try mod.function("tf_nv4_f32_pair"),
++                .f48_w4 = try mod.function("tf_nv4_f48_w4"),
++                .f48_pair = try mod.function("tf_nv4_f48_pair"),
+                 .f64 = try mod.function("tf_nv4_f64"),
+                 .f64_pair = try mod.function("tf_nv4_f64_pair"),
+                 .f96 = try mod.function("tf_nv4_f96"),
+@@ -134,14 +175,25 @@ pub const Kernels = struct {
+         var a = try args(x, xsc, m, kdim, parts, epi);
+         a.softcap = softcap;
+         const tiles: u32 = @intCast(a.tiles);
+-        const kind = choose(m, epi);
++        const kind = chooseLaunch(m, epi, tiles);
+         var la: hl.Args = .{};
+         try la.add(a);
++        const blk: u32 = switch (kind) {
++            .f16_w2, .f32_w2 => 64,
++            .f16_w4, .f32_w4, .f48_w4, .f48_pair => 128,
++            else => 256,
++        };
+         const g: hl.Dim3 = switch (kind) {
+             .f16 => .{ .x = ceilDiv(tiles, 8) * ceilDiv(@intCast(m), 16) },
++            .f16_w4 => .{ .x = ceilDiv(tiles, 4) * ceilDiv(@intCast(m), 16) },
++            .f16_w2 => .{ .x = ceilDiv(tiles, 2) * ceilDiv(@intCast(m), 16) },
+             .f16_pair => .{ .x = ceilDiv(tiles, 4) * ceilDiv(@intCast(m), 16) },
+             .f32 => .{ .x = ceilDiv(tiles, 8) * ceilDiv(@intCast(m), 32) },
++            .f32_w4 => .{ .x = ceilDiv(tiles, 4) * ceilDiv(@intCast(m), 32) },
++            .f32_w2 => .{ .x = ceilDiv(tiles, 2) * ceilDiv(@intCast(m), 32) },
+             .f32_pair => .{ .x = ceilDiv(tiles, 4) * ceilDiv(@intCast(m), 32) },
++            .f48_w4 => .{ .x = ceilDiv(tiles, 4) * ceilDiv(@intCast(m), 48) },
++            .f48_pair => .{ .x = ceilDiv(tiles, 2) * ceilDiv(@intCast(m), 48) },
+             .f64 => .{ .x = ceilDiv(tiles, 4), .y = ceilDiv(@intCast(m), 64) },
+             .f64_pair => .{ .x = ceilDiv(tiles, 2), .y = ceilDiv(@intCast(m), 64) },
+             .f96 => .{ .x = ceilDiv(tiles, 8) * ceilDiv(@intCast(m), 96) },
+@@ -151,7 +203,7 @@ pub const Kernels = struct {
+             .f256 => .{ .x = ceilDiv(tiles, 4), .y = ceilDiv(@intCast(m), 256) },
+             .f256_pair => .{ .x = ceilDiv(tiles, 2), .y = ceilDiv(@intCast(m), 256) },
+         };
+-        try go_(r, k.fns.get(kind), g, .{ .x = 256 }, s, &la);
++        try go_(r, k.fns.get(kind), g, .{ .x = blk }, s, &la);
+     }
+ 
+     fn go_(r: *const runtime.Runtime, f: Function, grid: hl.Dim3, blk: hl.Dim3, s: abi.Stream, a: *hl.Args) Error!void {
+diff --git a/zig/src/hip/ops/nvfp4.zig b/zig/src/hip/ops/nvfp4.zig
+index 487bb645a..8ab855003 100644
+--- a/zig/src/hip/ops/nvfp4.zig
++++ b/zig/src/hip/ops/nvfp4.zig
+@@ -38,13 +38,16 @@ pub fn project(o: Ops, x: Tensor, proj: Projection, h: Matrix, m: usize, f32_out
+ }
+ 
+ /// Row threshold above which W4A8 FP8 WMMA beats exact BF16 r16/r32 (M <= 32 is already ~95% DRAM roof in BF16).
+-const fp8_min_m: usize = 33;
++fn fp8MinM() usize {
++    if (@import("std").c.getenv("TF_MG_HIP_DRAFT_FP8")) |v| if (v[0] != '0') return 1;
++    return 33;
++}
+ 
+ /// A records projection through hip.nvfp4_wmma (or hip.nvfp4_fp8 past 32 rows when col_fold is present).
+ fn records(o: Ops, x: Tensor, proj: Projection, h: Matrix, m: usize, f32_out: bool) Error!Tensor {
+     const kind: t.Kind = if (f32_out) .f32 else .bf16;
+     const out: Tensor = .{ .ptr = try o.arena.take(m * proj.n * kind.size()), .kind = kind };
+-    if (m >= fp8_min_m and h.col_fold != 0 and o.l.nvfp4_fp8.wmma12) {
++    if (m >= fp8MinM() and h.col_fold != 0 and o.l.nvfp4_fp8.wmma12) {
+         const f8 = @import("../launches/nvfp4_fp8.zig");
+         if (f8.fits(proj.n, proj.k)) {
+             const mark = o.arena.mark();
+@@ -71,7 +74,7 @@ pub fn group(o: Ops, x: Tensor, ps: []const Projection, m: usize, outs: []Tensor
+     const wm = @import("../launches/nvfp4_wmma.zig");
+     if (ps.len < 2 or ps.len > wm.most_parts or outs.len < ps.len or m == 0 or x.kind != .bf16 or !o.bf16 or o.prefill) return false;
+     const k = ps[0].k;
+-    var all_folded = m >= fp8_min_m;
++    var all_folded = m >= fp8MinM();
+     for (ps) |pr| {
+         const h = pr.nvfp4 orelse return false;
+         if (h.records == 0 or h.globals != 0 or pr.k != k or !wm.fits(pr.n, k)) return false;
+@@ -117,7 +120,7 @@ pub fn swiglu(o: Ops, x: Tensor, gate: Projection, up: Projection, m: usize) Err
+     if (gate.n != up.n or gate.k != up.k or !wm.fits(gate.n, gate.k)) return null;
+     if (!o.fused() or !o.l.nvfp4_wmma.wmma12) return null;
+     const out: Tensor = .{ .ptr = try o.arena.take(m * gate.n * 2), .kind = .bf16 };
+-    if (m >= fp8_min_m and hg.col_fold != 0 and hu.col_fold != 0 and o.l.nvfp4_fp8.wmma12) {
++    if (m >= fp8MinM() and hg.col_fold != 0 and hu.col_fold != 0 and o.l.nvfp4_fp8.wmma12) {
+         const f8 = @import("../launches/nvfp4_fp8.zig");
+         const mark = o.arena.mark();
+         defer o.arena.release(mark);
+diff --git a/zig/src/hip/ops/project.zig b/zig/src/hip/ops/project.zig
+index 1c2a8e115..4f9b4be23 100644
+--- a/zig/src/hip/ops/project.zig
++++ b/zig/src/hip/ops/project.zig
+@@ -55,7 +55,8 @@ pub fn project(o: Ops, x: Tensor, proj: Projection, m: usize, f32_out: bool) Err
+                 }
+                 const kind: t.Kind = if (f32_out) .f32 else .bf16;
+                 const out: Tensor = .{ .ptr = try o.arena.take(m * proj.n * kind.size()), .kind = kind };
+-                try denseGemm(o, o.l.dense.serve, x, h.weight, out, m, proj.n, proj.k);
++                const use_wmma = o.l.dense.wmma12 and (if (@import("std").c.getenv("TF_MG_DENSE_WMMA")) |v| v[0] != '0' else true);
++                try denseGemm(o, if (use_wmma) .wmma12 else o.l.dense.serve, x, h.weight, out, m, proj.n, proj.k);
+                 return out;
+             },
+             // an EXL3 checkpoint's unquantized linears, kept in the fp16 they are stored in
+diff --git a/zig/src/hip_serve/backend.zig b/zig/src/hip_serve/backend.zig
+index da58ed62e..f456048d5 100644
+--- a/zig/src/hip_serve/backend.zig
++++ b/zig/src/hip_serve/backend.zig
+@@ -195,7 +195,10 @@ pub fn settle(h: anytype, lane: anytype) !void {
+ /// Before a draft: the rows the request names kept, or every pending row.
+ pub fn keepFor(h: anytype, lane: anytype, r: be.DraftRequest) !void {
+     if (lane.pending == null) return;
+-    if (r.rows) |kept| try h.keepRows(lane, kept.len) else try settle(h, lane);
++    if (r.rows) |kept| {
++        if (comptime @hasDecl(@TypeOf(h.*), "keepPath")) return h.keepPath(lane, kept);
++        return h.keepRows(lane, kept.len);
++    } else try settle(h, lane);
+ }
+ 
+ /// The lane core's backend over family `F`: its `streams`, `tp`, `e.ctx` and `F.Lane`, and the hooks `vtable` calls.
+@@ -357,17 +360,22 @@ pub fn Backend(comptime F: type) type {
+             try h.verify(windows, out);
+         }
+ 
+-        /// Keep each stream's accepted prefix: its length, and the state after its last kept row.
++        /// Keep each stream's accepted prefix or tree path: its length, and the state after its last kept row.
+         fn keepFn(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
+             const h = of(ptr);
+             const began = nowNs();
+             defer h.streams.timed(1, began);
+             for (windows, paths) |w, path| {
+                 const lane = try h.streams.get(w.stream);
+-                for (path, 0..) |r, j| if (r != j) return error.TreesNotBuilt;
+-                // the draft request of the same round may have kept these rows already
+-                if (lane.pending == null) continue;
+-                try h.keepRows(lane, path.len);
++                if (comptime @hasDecl(F, "keepPath")) {
++                    if (lane.pending == null) continue;
++                    try h.keepPath(lane, path);
++                } else {
++                    for (path, 0..) |r, j| if (r != j) return error.TreesNotBuilt;
++                    // the draft request of the same round may have kept these rows already
++                    if (lane.pending == null) continue;
++                    try h.keepRows(lane, path.len);
++                }
+             }
+             try h.flush();
+         }
+diff --git a/zig/src/hip_serve/costs.zig b/zig/src/hip_serve/costs.zig
+index d24f8a061..62dd57f26 100644
+--- a/zig/src/hip_serve/costs.zig
++++ b/zig/src/hip_serve/costs.zig
+@@ -25,7 +25,7 @@ pub const most_streams = 8;
+ pub const most_rows = 256;
+ 
+ pub const Costs = struct {
+-    window: [16]Cost = undefined,
++    window: [64]Cost = undefined,
+     windows: usize = 0,
+     shared: [most_rows]Cost = undefined,
+     shareds: usize = 0,
+@@ -65,20 +65,37 @@ pub fn forwards(r: anytype, widest: usize, streams: usize, batch_rows: usize, ou
+ /// `r.time(&.{w})` (one forward's mean ms) of a lone window of each width to `widest` rows, pooled across tile steps.
+ pub fn windows(r: anytype, widest: usize, out: *Costs) !void {
+     out.windows = 0;
+-    for (1..out.window.len + 1) |w| {
+-        if (w > widest) break;
++    const cap = @min(widest, out.window.len);
++    const exact_hi = @min(cap, 16);
++    for (1..exact_hi + 1) |w| {
+         out.window[out.windows] = .{ .width = @intCast(w), .ms = try r.time(&.{w}) };
+         out.windows += 1;
+     }
++    if (cap > 16) {
++        var prev_w: usize = 16;
++        var prev_ms: f64 = out.window[15].ms;
++        while (prev_w < cap) {
++            const next_w = @min(cap, prev_w + 4);
++            const next_ms = try r.time(&.{next_w});
++            const span: f64 = @floatFromInt(next_w - prev_w);
++            for (prev_w + 1..next_w + 1) |w| {
++                const frac = @as(f64, @floatFromInt(w - prev_w)) / span;
++                out.window[out.windows] = .{ .width = @intCast(w), .ms = prev_ms + frac * (next_ms - prev_ms) };
++                out.windows += 1;
++            }
++            prev_w = next_w;
++            prev_ms = next_ms;
++        }
++    }
+     poolWindowRows(out.window[0..out.windows]);
+ }
+ 
+ /// Pools rising added-row ms within each 4-row regime so a tile step never prices an earlier draft under a later one.
+ pub fn poolWindowRows(ws: []Cost) void {
+     if (ws.len <= 2) return;
+-    std.debug.assert(ws.len <= 16);
+-    var sums: [16]f64 = undefined;
+-    var counts: [16]f64 = undefined;
++    std.debug.assert(ws.len <= 64);
++    var sums: [64]f64 = undefined;
++    var counts: [64]f64 = undefined;
+     var m: usize = 0;
+     var first: usize = 0;
+     for (ws[0 .. ws.len - 1], ws[1..], 2..) |a, b, r| {
+diff --git a/zig/src/hip_serve/draft/context.zig b/zig/src/hip_serve/draft/context.zig
+index d28b11a9c..f322aedf6 100644
+--- a/zig/src/hip_serve/draft/context.zig
++++ b/zig/src/hip_serve/draft/context.zig
+@@ -6,8 +6,8 @@ const shortlist = @import("shortlist.zig");
+ 
+ pub const Segment = hip.draft_ops.Segment;
+ 
+-/// Drafts a stream holds at most: a block of 16, the ring's padded block (config.ringRows), but its pending row.
+-pub const most_held = 15;
++/// Drafts a stream holds at most: up to 63 tree nodes (64-row verify window including the pending root).
++pub const most_held = 63;
+ 
+ /// A stream's context: its layers' key/value ring (device address) over [begin, end), and the chain or tree held.
+ pub const Ctx = struct {
+diff --git a/zig/src/hip_serve/draft/draft.zig b/zig/src/hip_serve/draft/draft.zig
+index 0eb42c499..226e32c0c 100644
+--- a/zig/src/hip_serve/draft/draft.zig
++++ b/zig/src/hip_serve/draft/draft.zig
+@@ -104,7 +104,7 @@ pub const Draft = struct {
+     tree_nodes: usize = 0,
+     /// Empirical landing calibration for grown tree nodes.
+     landing: select.Landing = .{},
+-    costs: [16]lanes.config.Cost = undefined,
++    costs: [64]lanes.config.Cost = undefined,
+     n_costs: usize = 0,
+     /// Whole-block hold passes by stream count (timeHolds): how a full_block target's rounds price holding streams.
+     holds: [hold_counts.len]lanes.depth.HoldCost = undefined,
+@@ -118,7 +118,9 @@ pub const Draft = struct {
+     /// Effective tree node budget for `target_nodes`, strictly validating TF_NO_TREES and TF_DRAFT_NODES.
+     pub fn treeNodesFor(target_nodes: usize) !usize {
+         const no_trees = try platform.environment.read(bool, "TF_NO_TREES", false);
+-        return if (target_nodes > 0) @min(target_nodes, try select.nodes(context.most_held + 1, no_trees)) else 0;
++        if (no_trees or target_nodes == 0) return 0;
++        if (std.c.getenv("TF_DRAFT_NODES") == null) return @min(target_nodes, 47);
++        return @min(target_nodes, try select.nodes(context.most_held + 1, no_trees));
+     }
+ 
+     /// The drafter of `dir` on target `src`, whose taps must already be the drafter's; frames of `streams` at most.
+@@ -150,7 +152,8 @@ pub const Draft = struct {
+             .shortlist_on = shortlist.headSlices(t.head) != null and c.topk <= 64,
+             .graphs = frame.Graphs.init(gpa),
+         };
+-        d.w = try weights.load(gpa, io, t.driver, dir, weights.Shape.of(c), weights.Packer.of(t.lib, t.stream), t.blas != null);
++        const use_blas = if (std.c.getenv("TF_MG_HIP_DRAFT_BLAS")) |v| v[0] != '0' else false;
++        d.w = try weights.load(gpa, io, t.driver, dir, weights.Shape.of(c), weights.Packer.of(t.lib, t.stream), t.blas != null and use_blas);
+         errdefer d.w.deinit();
+         const drafts = streams * (c.block - 1);
+         d.logits = try gpa.alloc(f32, drafts * c.topk);
+diff --git a/zig/src/hip_serve/draft/frame.zig b/zig/src/hip_serve/draft/frame.zig
+index 4fb7e9c81..4bbea2708 100644
+--- a/zig/src/hip_serve/draft/frame.zig
++++ b/zig/src/hip_serve/draft/frame.zig
+@@ -238,14 +238,28 @@ pub fn dispatch(graphs: *Graphs, enabled: bool, queued: *bool, r: Dispatch) !Out
+     return r.run();
+ }
+ 
++var draft_prof_done: bool = false;
++
++fn syncNs(o: Ops) u64 {
++    _ = o.l.r.api.hipStreamSynchronize(o.stream);
++    var ts: std.c.timespec = undefined;
++    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
++    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
++}
++
+ /// One frame of `streams` streams, `block` rows each (2 to the config's), over the scalars at `dev`: candidates.
+ pub fn forward(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usize, narrow: bool) !Out {
+     const c = net.c;
+     if (block < 2 or block > c.block) return error.BadDraftFrame;
+     const B = streams * block;
+     const hd = c.hidden;
++    const prof = o.stream != hip.counting and streams == 1 and !draft_prof_done and (if (std.c.getenv("TF_MG_PROFILE_DRAFT")) |v| v[0] != '0' else false);
++    if (prof) draft_prof_done = true;
++    var pt: [8]u64 = @splat(0);
++    const t_emb0 = if (prof) syncNs(o) else 0;
+     const h = try take(o, net.act, B * hd);
+     try o.embedRows(net.m.embed, dev + l.ids, B, h);
++    if (prof) pt[0] += syncNs(o) - t_emb0;
+     const x = try take(o, net.act, B * hd);
+     const h2 = try take(o, net.act, B * hd);
+     const at: dops.Attention = .{
+@@ -260,10 +274,13 @@ pub fn forward(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usi
+     for (net.w.layers, 0..) |w, i| {
+         const mark = o.arena.mark();
+         defer o.arena.release(mark);
++        const t1 = if (prof) syncNs(o) else 0;
+         try o.rms(h, w.input_norm, x, B, hd, c.eps);
+         const dyn = try o.project(x, w.attn_conv, B, false);
+         const xin = try take(o, net.act, B * hd);
+         try dops.dynConv(o, x, dyn, w.attn_base, null, xin, B, hd, c.group, 0, block);
++        if (prof) pt[1] += syncNs(o) - t1;
++        const t2 = if (prof) syncNs(o) else 0;
+         var outs: [4]Tensor = undefined;
+         const q, const k, const v = if (try o.projectGroup(xin, &.{ w.q, w.k, w.v }, B, &outs))
+             .{ outs[0], outs[1], outs[2] }
+@@ -285,10 +302,14 @@ pub fn forward(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usi
+         // the ring holds absorbed rows only (block keys come from k32 and v); causal masks block rows past local
+         try dops.attention(o, q32, k32, v, attentionMask(c.causal, dev, l), dev + l.segs, shape, parts, att);
+         const attn = try o.project(att, w.o, B, false);
++        if (prof) pt[2] += syncNs(o) - t2;
++        const t3 = if (prof) syncNs(o) else 0;
+         try dops.dynConv(o, attn, dyn, w.attn_base, h, h2, B, hd, c.group, 1, block);
+         try o.rms(h2, w.post_norm, x, B, hd, c.eps);
+         const mdyn = try o.project(x, w.mlp_conv, B, false);
+         try dops.dynConv(o, x, mdyn, w.mlp_base, null, xin, B, hd, c.group, 0, block);
++        if (prof) pt[3] += syncNs(o) - t3;
++        const t4 = if (prof) syncNs(o) else 0;
+         const act = if (try o.projectSwiglu(xin, w.gate, w.up, B)) |fused| fused else blk: {
+             const gate, const up = if (try o.projectGroup(xin, &.{ w.gate, w.up }, B, &outs))
+                 .{ outs[0], outs[1] }
+@@ -300,9 +321,11 @@ pub fn forward(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usi
+         };
+         const down = try o.project(act, w.down, B, false);
+         try dops.dynConv(o, down, mdyn, w.mlp_base, h2, h, B, hd, c.group, 1, block);
++        if (prof) pt[4] += syncNs(o) - t4;
+     }
+     // the draft rows: every stream's block but its pending row, final-normed, through the target's head
+     const rows = streams * (block - 1);
++    const t5 = if (prof) syncNs(o) else 0;
+     const masked = try take(o, net.act, rows * hd);
+     try dops.maskRows(o, h, masked, streams, hd, block);
+     try o.rms(masked, net.w.final_norm, x, rows, hd, c.eps);
+@@ -311,18 +334,46 @@ pub fn forward(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usi
+     if (narrow) {
+         if (shortlist.headSlices(net.m.head)) |sl| {
+             const head_logits = try o.project(x, sl.head, rows, false);
++            if (prof) pt[5] += syncNs(o) - t5;
++            const t6 = if (prof) syncNs(o) else 0;
+             try o.topkRows(head_logits, rows, sl.head.n, dev + l.ks, c.topk, top_ids, top_vals);
+             const tail_logits = try o.project(x, sl.tail, rows, false);
+-            try o.topkMergeTail(tail_logits, rows, sl.tail.n, shortlist.tail_lo, dev + l.ks, c.topk, top_ids, top_vals);
++            try o.topkMergeTail(tail_logits, rows, sl.tail.n, sl.tail_offset, dev + l.ks, c.topk, top_ids, top_vals);
++            if (prof) pt[6] += syncNs(o) - t6;
+         } else {
+             const logits = try o.project(x, net.m.head, rows, false);
++            if (prof) pt[5] += syncNs(o) - t5;
++            const t6 = if (prof) syncNs(o) else 0;
+             try o.topkRows(logits, rows, net.m.head.n, dev + l.ks, c.topk, top_ids, top_vals);
++            if (prof) pt[6] += syncNs(o) - t6;
+         }
+     } else {
+         const logits = try o.project(x, net.m.head, rows, false);
++        if (prof) pt[5] += syncNs(o) - t5;
++        const t6 = if (prof) syncNs(o) else 0;
+         try o.topkRows(logits, rows, net.m.head.n, dev + l.ks, c.topk, top_ids, top_vals);
++        if (prof) pt[6] += syncNs(o) - t6;
+     }
++    const t7 = if (prof) syncNs(o) else 0;
+     const hp = try o.project(x, net.w.selector, rows, false);
++    if (prof) {
++        pt[7] += syncNs(o) - t7;
++        std.log.info(
++            "DRAFT PROFILE (ms, narrow={}): emb={d:.2} aconv={d:.2} qkvo={d:.2} mconv={d:.2} mlp={d:.2} head={d:.2} topk={d:.2} sel={d:.2} sum={d:.2}",
++            .{
++                narrow,
++                @as(f64, @floatFromInt(pt[0])) / 1e6,
++                @as(f64, @floatFromInt(pt[1])) / 1e6,
++                @as(f64, @floatFromInt(pt[2])) / 1e6,
++                @as(f64, @floatFromInt(pt[3])) / 1e6,
++                @as(f64, @floatFromInt(pt[4])) / 1e6,
++                @as(f64, @floatFromInt(pt[5])) / 1e6,
++                @as(f64, @floatFromInt(pt[6])) / 1e6,
++                @as(f64, @floatFromInt(pt[7])) / 1e6,
++                @as(f64, @floatFromInt(pt[0] + pt[1] + pt[2] + pt[3] + pt[4] + pt[5] + pt[6] + pt[7])) / 1e6,
++            },
++        );
++    }
+     return .{ .top_ids = top_ids, .top_vals = top_vals, .hp = hp.ptr };
+ }
+ 
+diff --git a/zig/src/hip_serve/draft/shortlist.zig b/zig/src/hip_serve/draft/shortlist.zig
+index 2a70169ae..8b5545834 100644
+--- a/zig/src/hip_serve/draft/shortlist.zig
++++ b/zig/src/hip_serve/draft/shortlist.zig
+@@ -8,15 +8,32 @@ pub const tail_lo: usize = 248000;
+ pub const tail_rows: usize = 320;
+ pub const total_rows: usize = head_rows + tail_rows;
+ 
+-/// Two contiguous row views of a Qwen4 LM head covering `[0, 98304) U [248000, 248320)`.
++pub const vocab_mg: usize = 202048;
++pub const mg_head_rows: usize = 98304;
++pub const mg_tail_lo: usize = 200000;
++pub const mg_tail_rows: usize = 2048;
++
++fn mgHeadRows() usize {
++    if (std.c.getenv("TF_MG_SHORTLIST_ROWS")) |v| {
++        const s = std.mem.sliceTo(v, 0);
++        if (std.fmt.parseInt(usize, s, 10)) |n| {
++            const aligned = (n / 16) * 16;
++            if (aligned >= 16384 and aligned <= mg_tail_lo) return aligned;
++        } else |_| {}
++    }
++    return mg_head_rows;
++}
++
++/// Two contiguous row views of an LM head covering `[0, head_rows) U [tail_offset, tail_offset + tail_rows)`.
+ pub const Slices = struct {
+     head: hip.quant.Projection,
+     tail: hip.quant.Projection,
++    tail_offset: usize,
+ };
+ 
+-/// Reports whether `tok` lies inside the Qwen4 shortlist ranges.
++/// Reports whether `tok` lies inside the shortlist ranges.
+ pub fn inShortlist(tok: u32) bool {
+-    return tok < head_rows or (tok >= tail_lo and tok < tail_lo + tail_rows);
++    return tok < mgHeadRows() or (tok >= mg_tail_lo and tok < vocab_mg) or (tok >= tail_lo and tok < tail_lo + tail_rows);
+ }
+ 
+ /// Sliding 32-token hysteresis tracker that widens a stream to full vocabulary on sustained outside tokens.
+@@ -51,11 +68,23 @@ fn tableBytes(tables: hip.quant.Tables) u64 {
+     };
+ }
+ 
+-/// Zero-copy contiguous output-row view `[first_row, first_row + count)` of a row-major projection.
++/// Zero-copy contiguous output-row view `[first_row, first_row + count)` of a row-major or NVFP4-record projection.
+ pub fn rowSlice(p: hip.quant.Projection, first_row: u32, count: u32) ?hip.quant.Projection {
+-    if (count == 0 or p.k == 0 or p.partial or p.nvfp4 != null or p.fp8 != null) return null;
++    if (count == 0 or p.k == 0 or p.partial or p.fp8 != null) return null;
+     const end = std.math.add(u32, first_row, count) catch return null;
+     if (end > p.n) return null;
++    if (p.nvfp4) |nv| {
++        if (nv.records == 0 or nv.globals != 0) return null;
++        if (first_row % 16 != 0 or count % 16 != 0 or p.k % 256 != 0) return null;
++        const tile_bytes: u64 = (@as(u64, p.k) / 256) * 2304;
++        const rec_off = (@as(u64, first_row) / 16) * tile_bytes;
++        var sliced_nv = nv;
++        sliced_nv.records = std.math.add(u64, nv.records, rec_off) catch return null;
++        if (nv.col_fold != 0) {
++            sliced_nv.col_fold = std.math.add(u64, nv.col_fold, @as(u64, first_row) * @sizeOf(f32)) catch return null;
++        }
++        return .{ .n = count, .k = p.k, .partial = false, .nvfp4 = sliced_nv };
++    }
+     const handle = p.handle orelse return null;
+     const row0: u64 = first_row;
+     const k: u64 = p.k;
+@@ -90,13 +119,26 @@ pub fn rowSlice(p: hip.quant.Projection, first_row: u32, count: u32) ?hip.quant.
+     return .{ .n = count, .k = p.k, .partial = false, .handle = sliced };
+ }
+ 
+-/// Returns in-place head and tail views when `head` matches Qwen4's vocabulary and format, else null.
++/// Returns in-place head and tail views when `head` matches Qwen4 or Muse-Glimmer vocabulary and format, else null.
+ pub fn headSlices(head: hip.quant.Projection) ?Slices {
+-    if (head.n != vocab_qwen4) return null;
+-    return .{
+-        .head = rowSlice(head, 0, @intCast(head_rows)) orelse return null,
+-        .tail = rowSlice(head, @intCast(tail_lo), @intCast(tail_rows)) orelse return null,
+-    };
++    if (head.n == vocab_qwen4) {
++        return .{
++            .head = rowSlice(head, 0, @intCast(head_rows)) orelse return null,
++            .tail = rowSlice(head, @intCast(tail_lo), @intCast(tail_rows)) orelse return null,
++            .tail_offset = tail_lo,
++        };
++    }
++    if (head.n == vocab_mg) {
++        const enabled = if (std.c.getenv("TF_MG_HIP_DRAFT_SHORTLIST")) |v| v[0] != '0' else true;
++        if (!enabled) return null;
++        const rows = mgHeadRows();
++        return .{
++            .head = rowSlice(head, 0, @intCast(rows)) orelse return null,
++            .tail = rowSlice(head, @intCast(mg_tail_lo), @intCast(mg_tail_rows)) orelse return null,
++            .tail_offset = mg_tail_lo,
++        };
++    }
++    return null;
+ }
+ 
+ test "inShortlist covers Qwen4 head and special tail ranges exclusively" {

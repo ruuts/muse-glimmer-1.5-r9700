@@ -1,136 +1,125 @@
-# Muse-Glimmer-1.5-30B on AMD Radeon AI PRO R9700 (`gfx1201`) — ROCm/HIP Recipe
+# Muse-Glimmer-1.5-30B on AMD Radeon AI PRO R9700 (`gfx1201`) — ROCm/HIP Recipes
 
-Lossless `llama.cpp` ROCm/HIP recipe and custom RDNA 4 (`gfx1201`) kernel patch for running **`Muse-Glimmer-1.5-30B-UD-Q4_K_XL`** with **DFlash-2 speculative decoding (`n_max=15`)**, **Vision (`--mmproj`)**, and **256K context (`-c 262144`)** on a single 32 GiB AMD Radeon AI PRO R9700.
+Custom RDNA 4 (`gfx1201`) ROCm/HIP kernel optimizations for running **Muse-Glimmer-1.5-30B** with **DFlash-2 speculative decoding** and **Vision** on a single 32 GiB **AMD Radeon AI PRO R9700**.
 
-Compared to stock `llama.cpp` Vulkan (`radv`) at the same quiet `210 W` power cap, **Round 2** cuts verify+draft step latency from **`81.5 ms` → `43.0–43.6 ms` (`1.88×` faster)**, pushes coding decode up to **`261.3 tok/s` peak (`193.5 tok/s` mean at `temp=0.0`, `182.8 tok/s` median / `194.1 tok/s` peak at `temp=1.0`, and `175.9 tok/s` peak on the 6-prompt `code_bench.py` suite)**, lifts live cold 4K/32K prefill from **`951 / 961` → `1,262 / 1,248 tok/s` (`+30–33%`, and `1,588 / 1,537 tok/s` on `llama-bench` at `210 W` or `1,798 / 1,770 tok/s` at `300 W`)**, and fits the full 256K `f16` KV + Vision + DFlash-2 stack in **`23.42 GiB` idle (`~24.1 GiB` active)** with **0.00% quantization loss**.
+This repository contains two complete, verified HIP tracks:
+
+1. **Track 1 (Recommended) — TensorFold HIP NVFP4 (`r9700-v6`)**: built on top of [`jayleaton/muse-glimmer-30b-tensorfold`](https://github.com/jayleaton/muse-glimmer-30b-tensorfold) (`release-v1`) and [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold), serving official [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) + DFlash-2 assistant with **`460,800` context**, `i8_wht` KV cache, native Vision, and `xgrammar` structured output.
+   - **Startup**: **`28–29.5 s`** (down from `~8 min` raw `release-v1`)
+   - **Cold Prefill (4K / 8K / 32K)**: **`3,455 / 3,473 / 3,241 tok/s`** (`+42%` over `release-v1` `2,436 / 2,317`, `+175%` over `llama.cpp`)
+   - **Single-Stream (`c1`) Code**: **`305.4 tok/s` peak** (`203.4 tok/s` 5-prompt `t=0` mean vs `141.1` `release-v1`; `x16` code `~845` decode / `637.5` wall)
+   - **Single-Stream (`c1`) Prose**: **`181.8 tok/s`** English (`en_ai`, `3.5×` vs `llama.cpp` `51.2`, `2.2×` vs `release-v1` chat `81.8`) and **`60.4 tok/s`** pure Dutch (`2.2×` vs `llama.cpp` `27.6`)
+2. **Track 2 — `llama.cpp` GGUF HIP (`Round 2`)**: lossless `UD-Q4_K_XL` GGUF + DFlash-2 + `--mmproj` + 256K `f16` KV in **`23.42 GiB`** VRAM (`261.3 tok/s` peak code, `1,262 / 1,248 tok/s` live prefill, `1,798 tok/s` `llama-bench` @ 300 W).
 
 ---
 
-## Measured Results (Single AMD Radeon AI PRO R9700 32 GiB)
+## Head-to-Head Summary (Single AMD Radeon AI PRO R9700 32 GiB)
 
-Test hardware: AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB GDDR6, measured `604.3 GB/s` read BW / `194.1 TFLOPS` FP16→FP32 WMMA, connected via USB4/TB5 eGPU dock), Arch Linux, ROCm `10.1/10.2` (`hip-runtime-amd 10.1-2`, `rocblas 10.2-2`, `rocprim 10.2-1`), pinned `llama.cpp` commit `3e3b487`.
+Test hardware: AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB GDDR6, measured `604.3 GB/s` read BW / `194.1 TFLOPS` FP16→FP32 WMMA, USB4/TB5 eGPU dock), Arch Linux, ROCm `10.1/10.2`.
 
-### 1. Stock Vulkan vs Round 1 HIP vs Round 2 HIP (`UD-Q4_K_XL`, `-c 262144` + `--mmproj` + DFlash-2)
+| Metric | `llama.cpp` Stock Vulkan (`210 W`) | `llama.cpp` HIP R2 (`210 W`) | `@jayleaton` TF `release-v1` (`300 W`) | **TensorFold HIP `r9700-v6` (`300 W`)** |
+|---|---:|---:|---:|---:|
+| Quant / Context / KV | `UD-Q4_K_XL` / 128K / `q8_0` | `UD-Q4_K_XL` / 256K / `f16` | `NVFP4` / 460K / `i8_wht` | **`NVFP4` / 460K / `i8_wht`** |
+| Cold Startup Time | `18 s` | `17 s` | `~8 min` *(local USB4)* | **`28–29.5 s`** |
+| Cold Prefill (4K / 8K / 32K) | `951 / — / 961 tok/s` | `1,262 / — / 1,248 tok/s` | `2,436 / — / 2,317` *(claimed)* | **`3,455 / 3,473 / 3,241 tok/s`** |
+| DFlash-2 Drafter (`c1`) | `~12 ms` | `~5.8 ms` | `14.43 ms` | **`4.30 ms`** (`98K`) / **`4.54 ms`** (`131K`) |
+| Single-Stream Code (`c1`) | `67.8` med / `~95` peak | `193.5` mean / `261.3` peak | `141.1` *(x1)* | **`203.4` 5p mean / `305.4 tok/s` peak** |
+| Single-Stream EN Prose (`c1`) | `~35 tok/s` | `51.2 tok/s` | `81.8 tok/s` *(chat)* | **`181.8 tok/s`** (`en_ai`) / **`97.0`** (`en_gpu`) |
+| Single-Stream NL Prose (`c1`) | `~18 tok/s` | `27.6 tok/s` | — | **`60.4 tok/s`** (`nl_ai`, pure Dutch) |
+| Concurrent `x16` Code | — | — | `846 tok/s` | **`~845` decode / `637.5 tok/s` wall** |
+| VRAM Footprint | `22.2 GiB` | `23.42 GiB` | `~30.8 GiB` | **`30.77 / 31.86 GiB`** |
 
-| Metric | Stock Vulkan (`210 W`) | Round 1 HIP (`210 W`) | **Round 2 HIP (`210 W`)** | **Round 2 HIP (`300 W`)** | Harness |
-|---|---:|---:|---:|---:|---|
-| Step time (`temp=0.0`, verify 16 + DFlash-2) | `81.50 ms` | `45.35 ms` (`1.80×`) | **`43.0–43.6 ms`** (`1.88×`) | — *(beats R1 `44.02 ms` @ 300 W)* | Live server (`-c 262144`, `f16` KV) |
-| Step time (`temp=1.0`, sampling active) | — | `48.8–49.2 ms` | **`47.15 ms`** | — | 5-prompt code (`temp=1.0`, `effort=low`) |
-| 5-prompt code (`temp=0.0`, `effort=low`) | — | — | **`193.5` mean / `261.3 tok/s` peak** | — | `lru_py 261.3`, `ring_cpp 222.7`, `dijk_rs 174.7` |
-| 5-prompt code (`temp=1.0`, `effort=low`) | — | — | **`182.8` median / `194.1 tok/s` peak** | — | `ring_cpp 194.1`, `lru_py 191.4`, `dijk_rs 182.8` |
-| 6-prompt `code_bench.py` (`ms/step` / peak) | `81.50 ms` / `~95` | `45.35 ms` / `170.13` | **`43.56 ms`** / **`175.87 tok/s`** | — | `bench/code_bench.py` (`1024 tok`, `temp=0.0`) |
-| Lazy tool-call decode (`tools: [...]`) | `~85 ms` | `45.2–49.2 ms` | **`156.8 tok/s`** | — | `tool_choice=auto`, GPU backend sampling active |
-| Live cold prefill (4K / 32K) | `951` / `961 tok/s` | `1,103` / `1,081 tok/s` | **`1,262`** / **`1,248 tok/s`** (`+30–33%`) | — | Live `llama-server` (`-c 262144`, cold prompt) |
-| `llama-bench` prefill (`pp512` / `pp2048`) | — | `1,203` / `1,299 tok/s` | **`1,588`** / **`1,537 tok/s`** (`+32% / +18%`) | **`1,798`** / **`1,770 tok/s`** (`+49% / +36%`) | `llama-bench -lm dio -fa 1` |
-| `llama-bench` verify batch (`pp32`) | — | `463.6 tok/s` (`69.0 ms`) | **`808.3 tok/s`** (`38.3 ms`, `1.80×`) | **`854.5 tok/s`** (`1.84×`) | `llama-bench -lm dio -fa 1` |
-| VRAM (`256K` + `--mmproj` + DFlash-2) | `22.2 GiB` (`128K`) | `23.41 GiB` idle / `23.78 GiB` peak | **`23.42 GiB` idle / `24.12 GiB` @ 32K** | — | **0 B extra steady-state VRAM** (in-place `Q4KW`) |
+---
 
-> **Why `210 W` vs `300 W` diverges on prefill but not decode:** In Round 2, our Wave-32 in-place `Q4KW` + pure-INT32 `Q8_G256` WMMA decode kernels stream all 52 layers + LM head (`14.93 GB`) in `28.7 ms` (`~520 GB/s` sustained across every projection, `567 GB/s` on FFN), saturating GDDR6 bandwidth at `MEM_CLK = 1258 MHz` regardless of power cap. Conversely, our 16 KB cooperative FP16 WMMA prefill kernel hits the `210 W` board power cap (`206/210 W`, throttling `sclk` ~2.95 → ~2.2 GHz), so lifting the cap to `300 W` unlocks another **`+13–15%`** prefill (`1,798 tok/s` on `pp512`, `1,770 tok/s` on `pp2048`). See [THEORY.md](THEORY.md) for the updated byte/FLOP analysis.
+## Track 1: TensorFold HIP NVFP4 (`r9700-v6`)
 
-### 2. Interleaved Vulkan vs HIP A/B Controls (`300 W`, Round 1 baseline reference, `bench/code_bench.py`)
+### What `patches/0002-tensorfold-hip-r9700-v6.patch` Changes
 
-| Run | Engine & KV | Load Time | `ms/step` (median) | Code Median | Code Peak |
+28 files (`+1,016 / -138`) cleanly applied on top of `jayleaton/muse-glimmer-30b-tensorfold` (`release-v1`, 146 patches over `ashhart/TensorFold @ c7c270d165`):
+
+1. **1-Slab + 64 MiB Pinned H2D Weight Loader (`weights.zig`)**:
+   - Replaces thousands of small unpinned host→device transfers with a single 64 MiB pinned staging slab, cutting cold startup over USB4 from **`~8 min` → `28–29.5 s`**.
+2. **W4A8 FP8 WMMA + Pipelined `TALL` (`BM=512, NW=16`) Prompt Prefill (`nvfp4_prefill.hip/.hpp`, `nvfp4_fp8.hip/.hpp`, `mg_prefill.zig`)**:
+   - Enables gfx12 FP8 WMMA + tall-tile pipelined GEMM/SwiGLU prefill (`TF_MG_HIP_PREFILL_FP8=1`, default on), pushing cold prefill to **`3,455 tok/s` (4K)**, **`3,473 tok/s` (8K)**, and **`3,241 tok/s` (32K)** (`3,066–3,164 tok/s` end-to-end SSE).
+3. **`3.35×` Faster DFlash-2 Drafter via gfx12 `WMMA12` + Zero-Copy NVFP4 Shortlist (`project.zig`, `draft/frame.zig`, `draft/shortlist.zig`, `draft/draft.zig`)**:
+   - Switches native HIP `denseGemm` in the DFlash-2 drafter to gfx12 `WMMA12` (`16×64` tiles instead of `.dot2` `128×128`) and adds a zero-copy `98K–131K` NVFP4 LM-head shortlist (`TF_MG_HIP_DRAFT_SHORTLIST=1`, default on).
+   - Cuts DFlash-2 single-stream latency from **`14.43 ms` → `4.30 ms`** (`98K`) / **`4.54 ms`** (`131K`, `wide=0, widened=0` across code, EN, and NL).
+4. **Best-First Draft Tree (`T=48` / `T=64`) + 1-Launch GPU KV Compaction (`draft_tree.zig`, `kv.zig`, `attention.hpp`, `lanes.zig`, `engine.zig`)**:
+   - Tree-structured speculative verification with per-node depth-RoPE, tree attention masks, and a single-launch GPU KV compaction kernel (`2 µs`) that eliminates extra host round-trips.
+   - Delivers **bit-exact greedy parity** (`tree == chain`) while dramatically increasing accepted tokens per verify step on both code and natural-language prose (EN + NL).
+5. **Exact W4A16 BF16 `r16`/`r32` Verify + Parallel `SandwichTail` (`17..32`) + `f48` (`text.hip`, `nvfp4.zig`, `ops.zig`, `plan.zig`)**:
+   - Replaces FP8 verify with exact W4A16 BF16 `r16`/`r32` for `M <= 32`, parallel `SandwichTail` for `M = 17..32`, and `f48` for `M = 33..48`, bringing target verify down to **`27.55 / 30.95 / 31.60 / 33.83 / 37.18 ms`** (`M = 1 / 16 / 24 / 32 / 48`).
+
+### Runtime Profiles (Same Binary, Zero Rebuild)
+
+| Profile | Env Vars | `c1` Code (`lru_py` / 5p mean) | `c1` EN Prose (`en_ai` / `en_gpu`) | `c1` NL Prose (`nl_ai`) | DFlash-2 |
 |---|---|---:|---:|---:|---:|
-| `ctl-vulkan-a` | Stock Vulkan (`-ctk q8_0 -ctv q8_0`) | `18 s` | `72.56 ms` | `80.59 tok/s` | `105.44 tok/s` |
-| `cand-hip-12` (R1) | Patched HIP R1 (`-ctk f16 -ctv f16 --backend-sampling`) | `20 s` | `44.02 ms` (`1.66×`) | `130.09 tok/s` (`+61.4%`) | `178.11 tok/s` (`+68.9%`) |
-| **`round-2` (210 W!)** | **Patched HIP R2 (`Q4KW` + `Q8_G256` + Coop FP16 + `-c 262144`)** | **`17 s`** | **`43.56 ms` (`1.69×` @ 210 W!)** | — *(261.3 peak on 5-prompt)* | **`175.87 tok/s`** |
-| `ctl-vulkan-b` | Stock Vulkan (`-ctk q8_0 -ctv q8_0`) | `17 s` | `73.98 ms` | `78.66 tok/s` | `102.95 tok/s` |
+| **Balanced (default)** | `TF_DRAFT_NODES=47 TF_MG_TREE_BRANCH=4 TF_MG_TREE_SCALE=1.5 TF_MG_SHORTLIST_ROWS=98304` | `285.6` / `197.0 tok/s` | **`181.8`** / `94.1 tok/s` | **`60.4 tok/s`** | `4.30 ms` |
+| **Peak Code** | `TF_DRAFT_NODES=63 TF_MG_TREE_BRANCH=8 TF_MG_TREE_SCALE=1.2 TF_MG_SHORTLIST_ROWS=131072` | **`305.4`** (`297.8` srv) / **`203.4 tok/s`** (`s=1.35`) | `142.4` / **`97.0 tok/s`** | `54.8 tok/s` | `4.54 ms` (`wide=0`) |
 
-### 3. Qualification Gates (All PASS on Clean Build)
+### Qualification Gates (`r9700-v6`, All PASS)
 
-- **Chat & reasoning coherence**: PASS (`85.71 km/h` with separated `reasoning_content`).
-- **OpenAI tool-call round-trip (lazy & eager)**: PASS (`tool_choice=auto` lazy grammar keeps GPU backend sampling active at **`156.8 tok/s`** and transitions cleanly to CPU grammar on trigger; eager tool call returns exact JSON args `{"city":"Amsterdam"}`).
-- **Vision (`--mmproj`)**: PASS (correctly identifies images & reads screenshots).
-- **Greedy determinism (`temp=0.0`)**: PASS (bit-identical hashes across repeated runs).
-- **256K long-context needle retrieval**: PASS (exact needle retrieved at **207,800** prompt tokens with `-c 262144` and zero OOM).
+- **Greedy bit-exact parity (`tree == chain`)**: PASS (`lru_py` & `ring_cpp` exact SHA match).
+- **`xgrammar` JSON schema**: PASS (`{"primes":[2,3,5]}`).
+- **`xgrammar` required tool call**: PASS (`get_weather({"city":"Amsterdam","unit":"celsius"})`).
+- **Native Vision**: PASS (`Red` on test PNG).
+- **32K Long-Context Needle**: PASS (`FALCON-7391-ZETA` retrieved from `32,980` tokens in `11.08 s`).
+- **VRAM (`460.8K` ctx, 16 parallel streams, DFlash-2, Vision)**: PASS (`30.77 / 31.86 GiB`).
 
-See [bench/results.md](bench/results.md) for the full Round 1 + Round 2 hill-climb log.
-
----
-
-## What the Patch Changes (`patches/0001-rdna4-gfx1201-muse-glimmer-opt.patch`)
-
-26 files (`+4102 / -85`) against `ggml-org/llama.cpp` @ `3e3b487943e5c9608533476ae7edf35f748074f8`:
-
-1. **Wave-32 In-Place `Q4_K` → `Q4KW` Repack & Pure-INT32 `Q8_G256` WMMA Decode (`q4kw-rdna4.cuh`, `mmq-few.cu`, `mmq-few.cuh`, `mm.cu`, `ggml-cuda.cu`)**:
-   - Lazily repacks `Q4_K` `MUL_MAT` weight tensors in-place into contiguous Wave-32 `q4kw_tile` superblocks (`sizeof(q4kw_tile) == 16 * sizeof(block_q4_K) == 2,304 B` → **0 B steady-state extra VRAM**; uses a temporary 32 MiB strip buffer before HIP graph capture, cleans up on buffer free, skips `token_embd` and non-`MUL_MAT` tensors; kill-switch `GGML_HIP_NO_Q4KW=1`).
-   - Pure-INT32 back-to-back `v_wmma_i32_16x16x16_iu8` decode (`T = 1..32`) with per-256 activation quantization (`Q8_G256`, `ds_layout = 99`), zero-spill 2-pass fused `ffn_gate + ffn_up + SwiGLU` (`k_q4kw_decode_glu`), and fused multi-projection `Q + K + V + attn_gate` (`k_q4kw_decode_multi`). Verified `cos_sim = 0.9999932` vs FP64 reference; sustains `566.7 GB/s` on FFN (`520 GB/s` across all 52 layers + LM head).
-2. **16 KB Cooperative-Dequant FP16 WMMA Prefill (`q4kw-rdna4.cuh`, `mm.cu`, `fusion.cu`)**:
-   - 1-subblock cooperative dequantization (`120` VGPRs, `0` scratch spill, `16 KB` LDS) feeding `16×16×16` FP16 WMMA tiles (`k_q4kw_prefill_f16_coop`), plus fused `SwiGLU` (`k_q4kw_prefill_f16_coop_swiglu`) and fused `Q + K + V + attn_gate` (`k_q4kw_prefill_f16_coop_multi`) for full 64-CU occupancy on thin K/V projections. Verified `cos_sim = 0.9999999` vs FP64 reference.
-3. **Fused Norms, Gated Unary & Inlined `Q8_G256` Quantization (`norm.cu`, `norm.cuh`, `unary.cu`, `fusion.cu`)**:
-   - 5-op dual-output `post_norm + residual_add + next_pre_norm` (`rms_norm_post_add_pre_f32`) and contiguous `float4` `unary_gated` with inlined `Q8_G256` (`ds_layout = 99`) quantization directly into persistent `ctx.mmq_few_y_buf`, eliminating 153 separate activation quantization launches per step.
-4. **RDNA 4 Short-KV FlashAttention & Fast 2-Pass HIP Top-K (`fattn.cu`, `top-k.cu`, `dflash2.cpp`)**:
-   - Dedicated `k_fa_rdna4_hd128_f16` kernel (`n_kv <= 128`, `q <= 32`, `DKQ=DV=128`, `F16` K/V) avoiding split-K/fixup overhead on short prompts (`GGML_HIP_NO_FA128=1` kill-switch).
-   - 2-pass fast HIP Top-K (`k_top_k_fast_p1`/`p2`) for `k <= 32, nrows <= 64, ncols > 4096` (cuts DFlash-2's `202,048 × 16, k=16` selector from 5 radix passes to 1 scan in `0.11 ms`).
-   - Single-pass `float4` `k_dflash2_conv_f32` replacing ~360 tiny DFlash-2 conv ops per step with 20 launches.
-5. **HIP `ARGSORT`, Pure-Greedy GPU Sampling, Lazy-Grammar GPU Sampling & Opt-In Elastic DDTree (`argsort.cu`, `llama.h`, `llama-sampler.*`, `llama-context.cpp`, `llama-graph.*`, `common/sampling.*`, `common/speculative.*`, `common/common.cpp`, `server-context.cpp`)**:
-   - Enables `GGML_OP_ARGSORT` on HIP via `rocprim::segmented_radix_sort_pairs` + sparse shared-memory bitonic path (`≤ 1024` finite entries).
-   - Pure-greedy GPU fast path (`temp == 0.0`) skipping the `12.9 MB`/step PCIe/USB4 D2H logits copy.
-   - Keeps GPU `--backend-sampling` active while a lazy tool-call grammar awaits its trigger (saving `6.4–10.4 ms/step` in agentic harnesses like Pi/OpenCode), cleanly transitioning to exact CPU grammar on trigger.
-   - Opt-in DFlash-2 Elastic `DDTree` verification (`GGML_DFLASH2_TREE=32`; default `0` since `T=16` linear achieves higher net tok/s and 100% graph reuse on R9700 `Q4_K_XL`).
-
----
-
-## Requirements
-
-- **GPU**: AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB VRAM). Also compatible with other RDNA 4 (`gfx1201`) cards with ≥ 24 GiB VRAM (reduce `-c` or omit `--mmproj` on 16 GiB cards).
-- **ROCm toolchain**: `hip-runtime-amd`, `rocblas`, `hipblas`, `rocprim`, `cmake`, `ninja` (tested on Arch Linux with ROCm `10.1`/`10.2`; works on Ubuntu/Fedora ROCm `6.4+`/`7.x` with `gfx1201` support).
-- **Weights** (~19.6 GB disk): [`unsloth/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF):
-  - `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` (15.69 GB)
-  - `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (1.88 GB)
-  - `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` (2.06 GB)
-
----
-
-## Quickstart
-
-### 1. Build patched `llama.cpp` (ROCm/HIP `gfx1201`)
+### Quickstart (Track 1 — TensorFold HIP)
 
 ```bash
-./scripts/build.sh
+# 1. Build patched TensorFold HIP binary (requires Zig 0.17.x + ROCm hipcc)
+./scripts/build-tensorfold.sh
+
+# 2. Download official NVFP4 + DFlash-2 weights (~21 GB)
+./scripts/download-nvfp4.sh ./models
+
+# 3. Serve (set HIP_VISIBLE_DEVICES=1 if an AMD iGPU is device 0; add PROFILE=peak-code for T=64)
+HIP_VISIBLE_DEVICES=0 MODEL_DIR=./models/Muse-Glimmer-1.5-30B-NVFP4 \
+  DRAFTER_DIR=./models/Muse-Glimmer-1.5-30B-NVFP4-assistant \
+  ./scripts/serve-tensorfold.sh
 ```
-
-Overrides (via env vars): `LLAMA_DIR=./llama.cpp`, `BUILD_DIR=./build`, `AMDGPU_TARGETS=gfx1201`, `JOBS=$(nproc)`.
-
-### 2. Download weights
-
-```bash
-./scripts/download.sh ./models/Muse-Glimmer-1.5-30B
-```
-
-(Requires `hf` or `huggingface-cli` installed.)
-
-### 3. Serve
-
-Check which HIP device index is your R9700 (`rocminfo` or `amd-smi`; if you have an AMD iGPU, the R9700 is typically `HIP_VISIBLE_DEVICES=1`, otherwise `0`):
-
-```bash
-HIP_VISIBLE_DEVICES=0 MODEL_DIR=./models/Muse-Glimmer-1.5-30B ./scripts/serve.sh
-```
-
-**Why these flags matter:**
-- `-ctk f16 -ctv f16`: Muse-Glimmer has only 13 full-attention layers with 2 KV heads (`1.74 GB` at 128K in `f16`), so `f16` KV fits easily and runs faster than `q8_0` KV on RDNA 4 FlashAttention.
-- `--backend-sampling`: Keeps `top_k` / `top_p` / greedy sampling on GPU using our sparse HIP `ARGSORT` + greedy fast path.
-- `--load-mode dio`: Avoids Linux `mmap` page-allocation stalls under host memory/swap pressure (reliable ~20 s load).
-- `--no-warmup`: Brings `/health` up in ~20 s instead of ~120 s (the very first request after startup pays a one-time ~5–10 s rocBLAS Tensile init).
-
-### 4. Benchmark & Verify
-
-```bash
-# 6-prompt coding & step-latency benchmark
-python3 bench/code_bench.py http://127.0.0.1:8080 muse-glimmer-1.5-30b 1024
-
-# Acceptance gates: chat/reasoning, tool-call round-trip, greedy determinism, 256K needle retrieval
-# (optionally pass --image /path/to/image.jpg to also test --mmproj vision)
-python3 bench/qual_gates.py --base-url http://127.0.0.1:8080 --model muse-glimmer-1.5-30b --long-words 200000
-```
-
-### 5. Optional: `systemd` service
 
 See [systemd/r9700-glimmer.service.example](systemd/r9700-glimmer.service.example) for a drop-in systemd unit template.
 
+> **Prompt cache note on USB4 eGPUs:** `--prompt-cache-gib 0` avoids an ~830 MiB snapshot save stall on cold prompts over USB4; set `--prompt-cache-gib 4` (or `--prompt-cache-disk`) on PCIe x16 rigs or when optimizing for multi-turn KV reuse.
+
 ---
+
+## Track 2: `llama.cpp` GGUF HIP (`Round 2`)
+
+Lossless `llama.cpp` ROCm/HIP recipe and custom RDNA 4 (`gfx1201`) kernel patch (`patches/0001-rdna4-gfx1201-muse-glimmer-opt.patch`, 26 files `+4,102 / -85` against `ggml-org/llama.cpp @ 3e3b487`) for **`unsloth/Muse-Glimmer-1.5-30B-GGUF`** (`UD-Q4_K_XL` + `dflash-Q4_K_M` + `mmproj-Q8_0`) at 256K `f16` KV in **`23.42 GiB`** VRAM.
+
+### Highlights (`210 W` quiet cap & `300 W`)
+
+| Metric | Stock Vulkan (`210 W`) | Round 1 HIP (`210 W`) | **Round 2 HIP (`210 W`)** | **Round 2 HIP (`300 W`)** |
+|---|---:|---:|---:|---:|
+| Step time (`temp=0.0`, verify 16 + DFlash-2) | `81.50 ms` | `45.35 ms` (`1.80×`) | **`43.0–43.6 ms`** (`1.88×`) | — *(beats R1 `44.02 ms` @ 300 W)* |
+| 5-prompt code (`temp=0.0`, `effort=low`) | — | — | **`193.5` mean / `261.3 tok/s` peak** | — |
+| Lazy tool-call decode (`tools: [...]`) | `~85 ms` | `45.2–49.2 ms` | **`156.8 tok/s`** | — |
+| Live cold prefill (4K / 32K) | `951` / `961 tok/s` | `1,103` / `1,081 tok/s` | **`1,262`** / **`1,248 tok/s`** | — |
+| `llama-bench` prefill (`pp512` / `pp2048` / `pp32`) | — | `1,203` / `1,299` / `464` | **`1,588`** / **`1,537`** / **`808`** | **`1,798`** / **`1,770`** / **`855`** |
+| VRAM (`256K` + `--mmproj` + DFlash-2) | `22.2 GiB` (`128K`) | `23.41 GiB` | **`23.42 GiB` idle / `24.12 GiB` @ 32K** | — |
+
+### Quickstart (Track 2 — `llama.cpp` GGUF HIP)
+
+```bash
+./scripts/build.sh
+./scripts/download.sh ./models/Muse-Glimmer-1.5-30B
+HIP_VISIBLE_DEVICES=0 MODEL_DIR=./models/Muse-Glimmer-1.5-30B ./scripts/serve.sh
+```
+
+See [systemd/r9700-glimmer-llamacpp.service.example](systemd/r9700-glimmer-llamacpp.service.example), [THEORY.md](THEORY.md), and [bench/results.md](bench/results.md) for full kernel details and hill-climb logs.
+
+---
+
+## Credits & Attribution
+
+- **TensorFold engine**: [Ash Hart (`ashhart/TensorFold`)](https://github.com/ashhart/TensorFold)
+- **Muse-Glimmer-1.5-30B-NVFP4 TensorFold `release-v1` base recipe**: [JJ Eaton (`jayleaton/muse-glimmer-30b-tensorfold`)](https://github.com/jayleaton/muse-glimmer-30b-tensorfold)
+- **GGUF / `llama.cpp` upstream**: [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) and [`unsloth/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)
 
 ## License
 
-Recipe scripts, benchmarks, documentation, and patch are released under the [MIT License](LICENSE) (matching upstream `llama.cpp`). Model weights remain subject to their respective upstream licenses.
+Recipe scripts, benchmarks, documentation, and patches are released under the [MIT License](LICENSE). Model weights and upstream engines remain subject to their respective licenses.

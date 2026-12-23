@@ -1,8 +1,39 @@
 # Hill-Climb Progression & Qualification Evidence
 
-All runs use `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` + `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (`--spec-draft-n-max 15`) + `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` at `-c 131072` on a single AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB).
+---
 
-## Step-by-Step Hill-Climb (`210 W` Cap Unless Noted)
+## Track 1: TensorFold HIP NVFP4 (`r9700-v6`, Single R9700 @ `300 W`, `460,800` ctx, `i8_wht` KV, DFlash-2, Vision, `--prompt-cache-gib 0`)
+
+Built on `jayleaton/muse-glimmer-30b-tensorfold` (`release-v1`, 146 patches over `ashhart/TensorFold @ c7c270d165`) serving official `meta-models/Muse-Glimmer-1.5-30B-NVFP4` (`rev 10be8b0a`) + `Muse-Glimmer-1.5-30B-NVFP4-assistant`.
+
+| Run | Commit / Config | Startup | Cold 4K / 8K / 32K PP | DFlash-2 (`c1`) | Verify (`1/16/24/32/48`) | `c1` Code (`lru_py` / 5p mean) | `c1` EN Prose (`en_ai` / `en_gpu`) | `c1` NL Prose (`nl_ai`) | Verdict |
+|---|---|---:|---:|---:|---|---:|---:|---:|---|
+| `@jayleaton` v1 (claimed) | `0eea3aed` (`300 W`) | — | `2,436 / — / 2,317` | — | — | `141.1` (`x1`) | `81.8` (chat) | — | Reference |
+| `v1-stock` on our R9700 | `0eea3aed` (`210 W / 300 W`) | `~8 min` | `1,656 / — / 1,273` (`2,033` @300W) | `14.43 ms` | `29.5 / 32.0 ms` | `119–220` | — | — | Local baseline |
+| `r9700-v2` | 1-slab 64 MiB pinned loader, W4A8 FP8 + TALL prefill, native HIP DFlash-2 + 49K shortlist | **`28.0 s`** | **`3,455 / 3,473 / 3,241`** | `5.77 ms` | `29.46 / 32.02 / — / 34.39` | `223.2 / 173` | `— / 61.0` | `45.3` | **KEEP** |
+| `r9700-v3` | Best-First Draft Tree (`T=48`) + depth-RoPE + 1-launch GPU KV compaction (`2 µs`) | `30.4 s` | `3,455 / 3,473 / 3,241` | `5.96 ms` | `29.43 / 32.23 / 32.39 / 34.68 / 37.75` | `224.0 / 177.0` | `90.4 / 84.5` | `50.8` | **KEEP** |
+| `r9700-v4` (`W=2`, `DRAFT_FP8=1`) | `nv4_fp8` `W=2` + `DRAFT_FP8=1` + `f48` + `98K` shortlist | `30 s` | same | `6.28–6.38 ms` | `29.71 / 32.25 / 33.30 / 35.49 / 37.30` | `245.7–259.7` | `97.6 / 77.6` | `50.6` | **REJECT** `W=2` & `DRAFT_FP8=1`; **KEEP** `f48` + `98K` |
+| `r9700-v4` (`bf16_98k`) | Exact W4A16 BF16 (`r16`/`r32`) for `M<=32` + `98K` shortlist | `30 s` | same | `6.34 ms` | `27.58 / 30.99 / 32.21 / 34.69 / 37.95` | `263.0 / 192.2` | `113.1 / 82.1` | `55.0` | **KEEP** (`−1.65 to −2.27 ms` verify) |
+| `r9700-v5` (serial `r16` tail) | `tf_mg_nv4_tail_r16` on `M=2..16` | `30 s` | same | `6.23 ms` | `30.08 / 73.65 / 30.74 / 33.75` | — | — | — | **REJECT** serial `r16` for `M>1`; **KEEP** parallel `SandwichTail` (`r32`) |
+| **`r9700-v6` (`98K`, `T=48, b=4, s=1.5`)** | **WMMA12 DFlash-2 convs (`4.30 ms`), W4A16 `r16` + parallel `SandwichTail` (`17..32`), `f48`, `T=48`** | **`29.5 s`** | **`3,455 / 3,473 / 3,241`** (`3,083–3,164` SSE) | **`4.30 ms`** | **`27.55 / 30.95 / 31.60 / 33.83 / 37.18`** | **`285.6 / 197.0`** | **`181.8 / 94.1`** | **`60.4`** | **WINNER (balanced default)** |
+| **`r9700-v6` (`131K`, `T=64, b=8, s=1.2`)** | Same binary, runtime env `TF_DRAFT_NODES=63 TF_MG_TREE_BRANCH=8 TF_MG_TREE_SCALE=1.2 TF_MG_SHORTLIST_ROWS=131072` | **`29.5 s`** | **`3,455 / 3,473 / 3,241`** (`3,066–3,164` SSE) | **`4.54 ms`** (`wide=0`) | **`27.56 / 30.98 / 31.60 / 34.27 / 37.78 / 39.40`** | **`305.4`** (`297.8` srv) / **`203.4`** (`s=1.35`) | **`142.4 / 97.0`** | **`54.8`** | **WINNER (peak `c1` code `>= 300`, 0 widening)** |
+
+### Track 1 Qualification Gates (`r9700-v6`)
+- **Greedy parity (`tree == chain`)**: PASS (`lru_py` & `ring_cpp` exact SHA-256 match across tree vs chain)
+- **`xgrammar` JSON schema**: PASS (`{"primes":[2,3,5]}`)
+- **`xgrammar` required tool call**: PASS (`get_weather({"city":"Amsterdam","unit":"celsius"})`)
+- **Native Vision**: PASS (`Red` on 64×64 red PNG)
+- **32K Long-Context Needle (`32,980` tokens)**: PASS (`FALCON-7391-ZETA`, `11.08 s`)
+- **Concurrent `x16` code**: `~845 tok/s` decode / `637.5 tok/s` wall
+- **VRAM (`460.8K` ctx, 16 streams, DFlash-2, Vision)**: PASS (`30.77 / 31.86 GiB`)
+
+---
+
+## Track 2: `llama.cpp` GGUF HIP (`UD-Q4_K_XL` + DFlash-2 + Vision)
+
+All runs below use `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` + `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (`--spec-draft-n-max 15`) + `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` on a single AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB).
+
+### Step-by-Step Hill-Climb (`210 W` Cap Unless Noted)
 
 | Stage | Change | `ms/step` (median) | Code Median (`code_bench.py`) | Code Peak | Notes / Verdict |
 |---|---|---:|---:|---:|---|
@@ -22,9 +53,9 @@ All runs use `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` + `dflash-Muse-Glimmer-1.5-3
 | `r2-q4kw-int32` | Wave-32 in-place `Q4KW` repack (0 B extra VRAM) + pure-INT32 `Q8_G256` WMMA decode (`T=1..32`) + inlined `Q8_G256` in `norm`/`unary` | `~44 ms` | — | `259+ tok/s` (5p) | **Keep** (`cos_sim=0.9999932`; standalone FFN `566.7 GB/s`, `pp32 463.6 → 808.3 tok/s` `1.80×`) |
 | `r2-coop-fp16-pf` | 16 KB 1-subblock cooperative FP16 WMMA prefill (`120` VGPRs, 0 spill) + fused `SwiGLU` & `Q+K+V+gate` | — | — | — | **Keep** (`cos_sim=0.9999999`; `pp512 1,203 → 1,588` @ 210 W / `1,798` @ 300 W; `pp2048 1,299 → 1,537` / `1,770 tok/s`) |
 | `r2-ddtree` *(opt-in)* | Elastic DFlash-2 `DDTree` (`GGML_DFLASH2_TREE=32`) | `49.0 ms` GPU | — | `227.7 tok/s` (5p) | **Opt-in (`default 0`)**: `+10–15%` `mean_len` but `+22.5%` GPU step time; `T=16` linear wins net tok/s & keeps 100% graph reuse |
-| **`r2-final` (210 W)** | **Above + `k_fa_rdna4_hd128_f16` (`n_kv<=128`) + 2-pass fast HIP Top-K (`0.11 ms`) + SWA KV gate** | **`43.0–43.6 ms`** | **`193.5` mean (5p) / `182.8` med (`t=1.0`)** | **`261.3 tok/s` (5p) / `175.87` (`code_bench`)** | **Keep (Live)** — beats R1 even at 300 W (`43.56` vs `44.02 ms/step`); live 4K/32K **`1,262 / 1,248 tok/s`**; lazy-tool **`156.8 tok/s`**; **`23.42 GiB`** idle |
+| **`r2-final` (210 W)** | **Above + `k_fa_rdna4_hd128_f16` (`n_kv<=128`) + 2-pass fast HIP Top-K (`0.11 ms`) + SWA KV gate** | **`43.0–43.6 ms`** | **`193.5` mean (5p) / `182.8` med (`t=1.0`)** | **`261.3 tok/s` (5p) / `175.87` (`code_bench`)** | **Keep (Track 2)** — beats R1 even at 300 W (`43.56` vs `44.02 ms/step`); live 4K/32K **`1,262 / 1,248 tok/s`**; lazy-tool **`156.8 tok/s`**; **`23.42 GiB`** idle |
 
-## Round 2 Live Qualification (`210 W`, `-c 262144`, `-ctk f16 -ctv f16`, Vision `--mmproj`, DFlash-2)
+### Round 2 Live Qualification (`210 W`, `-c 262144`, `-ctk f16 -ctv f16`, Vision `--mmproj`, DFlash-2)
 
 ```text
 [VRAM_IDLE] 23.42 GiB | [VRAM_PEAK @ 32K] 24.12 GiB
@@ -37,28 +68,10 @@ All runs use `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` + `dflash-Muse-Glimmer-1.5-3
 [GATES]                      lazy-tool PASS (156.8 tok/s) | eager-tool PASS ({"city":"Amsterdam"}) | vision PASS ('Red') | 210K needle PASS ('R9700_FALCON_942')
 ```
 
-## Interleaved A/B Control Evidence (`300 W`, same session, `code_bench.py`)
+### Interleaved A/B Control Evidence (`300 W`, same session, `code_bench.py`)
 
 ```text
 ctl-vulkan-a : READY 18s | median 80.59 tok/s | max 105.44 tok/s | ms/step 72.56 | mean_len 5.82
 cand-hip-12  : READY 20s | median 130.09 tok/s | max 178.11 tok/s | ms/step 44.02 | mean_len 5.79
 ctl-vulkan-b : READY 17s | median 78.66 tok/s | max 102.95 tok/s | ms/step 73.98 | mean_len 5.82
 ```
-
-All 6 greedy prompt hashes matched bit-for-bit between `ctl-vulkan-a` and `ctl-vulkan-b`, confirming zero thermal or environmental drift across the run.
-
-## Qualification Gate Evidence (`cand-hip-12`)
-
-- **Chat & reasoning**: PASS — `85.71 km/h`, `1,369` reasoning characters separated in `reasoning_content`.
-- **Tool-call round-trip**: PASS — model emitted `get_gpu_temp({"gpu":"R9700"})`, received `{"gpu":"R9700","temp_c":49}`, replied `"The current temperature of the **R9700** GPU is **49°C**."`.
-- **Vision (`--mmproj`)**: PASS — accurately read author name and performance figure from a test screenshot.
-- **Greedy determinism**: PASS — two consecutive `temp=0.0` runs produced identical SHA-256 (`d6d28df637fd5762 == d6d28df637fd5762`).
-- **256K needle retrieval & lazy-grammar GPU sampling (`-c 262144`, `210 W`, `f16` KV)**:
-  - Load time: `17 s`; VRAM after load: `23.41 GiB`; peak VRAM after 210K prompt: **`23.78 GiB`** (`~8.1 GiB` free on 32 GiB R9700).
-  - With `tools: [...]` attached (`tool_choice=auto`, lazy grammar): `temp=1.0` dropped from `55.6 → 48.8–49.2 ms/step` (`101.9 tok/s` code, `43.2 tok/s` Dutch prose); `temp=0.0` dropped from `55.6 → 45.2 ms/step`.
-  - Lazy tool-call round-trip (`temp=1.0`): **PASS** (`{'gpu': 'R9700'}` → `49°C`); eager grammar (`tool_choice=required`): **PASS** (clean CPU fallback).
-  - Needle retrieval (`max_tokens=1024`, `temp=0.0`):
-    - `8,605` prompt tokens (`effort=low`): **`3/3`** exact codes in `8.2 s`
-    - `72,428` prompt tokens (`effort=medium`): **`3/3`** exact codes in `71.9 s`
-    - `110,478` prompt tokens (`effort=low`): **`3/3`** exact codes in `117.2 s`
-    - `210,350` prompt tokens (`effort=low`, 80% of 256K): **`3/3`** exact codes in `299.8 s` (`23.78 GiB` peak VRAM, zero errors).
