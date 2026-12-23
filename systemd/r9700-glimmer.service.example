@@ -17,6 +17,8 @@ Environment=LD_LIBRARY_PATH=/path/to/tensorfold-muse-glimmer/zig-out/native-hip/
 # Environment=TF_MG_TREE_SCALE=1.2
 # Environment=TF_MG_SHORTLIST_ROWS=131072
 Environment=TF_MG_SHORTLIST_ROWS=98304
+# Use --host 127.0.0.1 for keyless local access, or --host 0.0.0.0 with --api-key-file /path/to/key (--metrics-open optional).
+# --prompt-cache-gib 4 speeds up multi-turn chats (~2s resume @ 65K); set 0 for pure cold-prefill benchmarks over USB4.
 ExecStart=/path/to/tensorfold-muse-glimmer/zig-out/native-hip/bin/tensorfold-native serve \
   /path/to/models/Muse-Glimmer-1.5-30B-NVFP4 \
   --name muse-glimmer-1.5-30b \
@@ -27,7 +29,7 @@ ExecStart=/path/to/tensorfold-muse-glimmer/zig-out/native-hip/bin/tensorfold-nat
   --parallel 16 \
   --drafter /path/to/models/Muse-Glimmer-1.5-30B-NVFP4-assistant \
   --vision \
-  --prompt-cache-gib 0 \
+  --prompt-cache-gib 4 \
   --decode-share 0.25 \
   --loop-guard \
   --idle-unload 3600

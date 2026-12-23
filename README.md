@@ -94,7 +94,9 @@ HIP_VISIBLE_DEVICES=0 MODEL_DIR=./models/Muse-Glimmer-1.5-30B-NVFP4 \
 
 See [systemd/r9700-glimmer.service.example](systemd/r9700-glimmer.service.example) for a drop-in systemd unit template.
 
-> **Prompt cache note on USB4 eGPUs:** `--prompt-cache-gib 0` avoids an ~830 MiB snapshot save stall on cold prompts over USB4; set `--prompt-cache-gib 4` (or `--prompt-cache-disk`) on PCIe x16 rigs or when optimizing for multi-turn KV reuse.
+> **Operational notes:**
+> - **Prompt cache (`--prompt-cache-gib`):** Use `--prompt-cache-gib 4` (or higher on systems with ≥32 GiB RAM) for daily multi-turn agentic chats (`65K+` context turns resume in `~2 s` instead of `~22 s`). On USB4 eGPUs, `--prompt-cache-gib 0` avoids snapshot write overhead during raw cold-prefill benchmarking (`3,455 / 3,241 tok/s` vs `2,809 tok/s` with `4 GiB` cache enabled).
+> - **Binding `0.0.0.0`:** Upstream TensorFold refuses non-loopback `--host 0.0.0.0` without authentication — pass `--api-key-file /path/to/key` (plus `--metrics-open` if monitoring `/metrics` unauthenticated).
 
 ---
 
@@ -128,7 +130,7 @@ See [systemd/r9700-glimmer-llamacpp.service.example](systemd/r9700-glimmer-llama
 ## Credits & Attribution
 
 - **TensorFold engine**: [Ash Hart (`ashhart/TensorFold`)](https://github.com/ashhart/TensorFold)
-- **Muse-Glimmer-1.5-30B-NVFP4 TensorFold `release-v1` base recipe**: [JJ Eaton (`jayleaton/muse-glimmer-30b-tensorfold`)](https://github.com/jayleaton/muse-glimmer-30b-tensorfold)
+- **Muse-Glimmer-1.5-30B-NVFP4 TensorFold `release-v1` base recipe**: [JJ Eaton (`jayleaton/muse-glimmer-30b-tensorfold`)](https://github.com/jayleaton/muse-glimmer-30b-tensorfold) — upstream `v2` discussion tracked at [`#3`](https://github.com/jayleaton/muse-glimmer-30b-tensorfold/issues/3)
 - **GGUF / `llama.cpp` upstream**: [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) and [`unsloth/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)
 
 ## License
