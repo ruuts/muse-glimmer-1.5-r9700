@@ -16,7 +16,7 @@ This repository contains two complete, verified HIP tracks:
 
 ## Head-to-Head Summary (Single AMD Radeon AI PRO R9700 32 GiB)
 
-Test hardware: AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB GDDR6, measured `604.3 GB/s` read BW / `194.1 TFLOPS` FP16→FP32 WMMA, USB4/TB5 eGPU dock), Arch Linux, ROCm 7.x / 10.x.
+Test hardware: AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB GDDR6, measured `604.3 GB/s` read BW / `194.1 TFLOPS` FP16→FP32 WMMA, 40 Gbps USB4 eGPU dock), Arch Linux, ROCm 7.x / 10.x.
 
 | Metric | `llama.cpp` HIP R2 (`210 W`) | `@jayleaton` TF `release-v2` (`300 W`) | TF HIP `r9700-v6` (`300 W`) | **TF HIP `r9700-v7` (`300 W`, 0 env flags)** |
 |---|---:|---:|---:|---:|
