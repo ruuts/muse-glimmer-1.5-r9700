@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Launch Muse-Glimmer-1.5-30B-NVFP4 on TensorFold HIP (r9700-v6) with DFlash-2 Best-First Tree + Vision.
+# Launch Muse-Glimmer-1.5-30B-NVFP4 on TensorFold HIP (r9700-v7 over release-v2)
+# with T=64 Best-First Tree, adaptive c1/c16 calibration, pre-pinned HostPool prompt cache, and Vision.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -12,24 +13,11 @@ PORT="${PORT:-8080}"
 CTX="${CTX:-460800}"
 PARALLEL="${PARALLEL:-16}"
 MODEL_NAME="${MODEL_NAME:-muse-glimmer-1.5-30b}"
-PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-0}"
-PROFILE="${PROFILE:-balanced}" # balanced (T=48, 98K) or peak-code (T=64, 131K)
+PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-4}"
 
 # If your system has an AMD iGPU (device 0) + R9700 (device 1), set HIP_VISIBLE_DEVICES=1.
 export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0}"
 export LD_LIBRARY_PATH="${TF_PREFIX}/lib:/opt/rocm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-
-if [[ "$PROFILE" == "peak-code" ]]; then
-  export TF_DRAFT_NODES="${TF_DRAFT_NODES:-63}"
-  export TF_MG_TREE_BRANCH="${TF_MG_TREE_BRANCH:-8}"
-  export TF_MG_TREE_SCALE="${TF_MG_TREE_SCALE:-1.2}"
-  export TF_MG_SHORTLIST_ROWS="${TF_MG_SHORTLIST_ROWS:-131072}"
-else
-  export TF_DRAFT_NODES="${TF_DRAFT_NODES:-47}"
-  export TF_MG_TREE_BRANCH="${TF_MG_TREE_BRANCH:-4}"
-  export TF_MG_TREE_SCALE="${TF_MG_TREE_SCALE:-1.5}"
-  export TF_MG_SHORTLIST_ROWS="${TF_MG_SHORTLIST_ROWS:-98304}"
-fi
 
 for p in "$TF_BIN" "$MODEL_DIR" "$DRAFTER_DIR"; do
   if [[ ! -e "$p" ]]; then
